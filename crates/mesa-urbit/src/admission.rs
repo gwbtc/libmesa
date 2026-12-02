@@ -93,6 +93,22 @@ impl mesa_jael::AdmissionProfile for ProofProfile {
 }
 impl ProofProfile {
     pub fn screen_proof(&self, packet: &Buffer) -> Result<Candidate, Error> {
+        self.screen_proof_inner(packet, None)
+    }
+
+    pub fn screen_proof_with_framing(
+        &self,
+        packet: &Buffer,
+        framing: suite_c::Framing,
+    ) -> Result<Candidate, Error> {
+        self.screen_proof_inner(packet, Some(framing))
+    }
+
+    fn screen_proof_inner(
+        &self,
+        packet: &Buffer,
+        framing: Option<suite_c::Framing>,
+    ) -> Result<Candidate, Error> {
         if packet.len() > 1472 {
             return Err(Error::Limit);
         }
@@ -131,26 +147,20 @@ impl ProofProfile {
                 return Err(Error::Coordinate);
             }
             let tag = mesa_wire::DomainTag::new(&self.domain).map_err(|_| Error::Coordinate)?;
-            let key = open.pass.with_bytes(|bytes| {
-                let parsed = suite_c::parse_pass(
-                    bytes,
-                    tag,
-                    suite_c::Limits {
-                        max_blob_bytes: MAX_PROOF,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|_| Error::Shape)?;
-                let bound = BoundPass::new(parsed).map_err(|_| Error::Shape)?;
+            let limits = suite_c::Limits {
+                max_blob_bytes: MAX_PROOF,
+                ..Default::default()
+            };
+            let root = mesa_lss::Tree::build(data.fragment)
+                .map_err(|_| Error::Limit)?
+                .mesa_root();
+            let mut context = path::beam_prefix(open.sender, self.rift)?;
+            context.extend(name.path);
+            context.extend(root);
+            let verify_bound = |bound: BoundPass<'_>| -> Result<[u8; 32], Error> {
                 bound
                     .require_name(mesa_core::PeerId(open.sender))
                     .map_err(|_| Error::Coordinate)?;
-                let root = mesa_lss::Tree::build(data.fragment)
-                    .map_err(|_| Error::Limit)?
-                    .mesa_root();
-                let mut context = path::beam_prefix(open.sender, self.rift)?;
-                context.extend(name.path);
-                context.extend(root);
                 let current = bound.live_key().verify(&context, signature).is_ok();
                 let historical = self.historical_life_one
                     && open.sender_life == 1
@@ -159,6 +169,33 @@ impl ProofProfile {
                     return Err(Error::Encoding);
                 }
                 Ok(*bound.live_key().as_bytes())
+            };
+            let (key, evidence) = open.pass.with_bytes(|bytes| match framing {
+                Some(suite_c::Framing::Mat) => {
+                    let parsed = suite_c::parse_pass(bytes, tag, limits).map_err(|_| Error::Shape)?;
+                    let bound = BoundPass::new(parsed).map_err(|_| Error::Shape)?;
+                    Ok((verify_bound(bound)?, None))
+                }
+                Some(suite_c::Framing::Csize) => {
+                    let full = suite_c::reconstruct_csize_pass_from_atom(bytes, tag, limits)
+                        .map_err(|_| Error::Shape)?;
+                    let parsed =
+                        suite_c::parse_pass_csize(&full, tag, limits).map_err(|_| Error::Shape)?;
+                    let bound = BoundPass::new(parsed).map_err(|_| Error::Shape)?;
+                    Ok((verify_bound(bound)?, Some(Buffer::from(full))))
+                }
+                None => {
+                    if let Ok(parsed) = suite_c::parse_pass(bytes, tag, limits) {
+                        let bound = BoundPass::new(parsed).map_err(|_| Error::Shape)?;
+                        return Ok((verify_bound(bound)?, None));
+                    }
+                    let full = suite_c::reconstruct_csize_pass_from_atom(bytes, tag, limits)
+                        .map_err(|_| Error::Shape)?;
+                    let parsed =
+                        suite_c::parse_pass_csize(&full, tag, limits).map_err(|_| Error::Shape)?;
+                    let bound = BoundPass::new(parsed).map_err(|_| Error::Shape)?;
+                    Ok((verify_bound(bound)?, Some(Buffer::from(full))))
+                }
             })?;
             Ok(Candidate {
                 peer: open.sender,
@@ -166,7 +203,7 @@ impl ProofProfile {
                 life: open.sender_life,
                 rift: self.rift,
                 public_key: key,
-                evidence: open.pass,
+                evidence: evidence.unwrap_or(open.pass),
             })
         })
     }
