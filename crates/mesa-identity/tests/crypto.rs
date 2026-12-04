@@ -231,8 +231,12 @@ fn owned_ring_accepts_exact_blob_limit_and_rejects_one_byte_less() {
 fn kelvin8_csize_urbtc_bound_pass_and_material_roundtrip() {
     let gen_seed = mesa_crypto::sha256(b"urbtc-cross-repo-genesis");
     let live_seed = mesa_crypto::sha256(b"urbtc-cross-repo-live");
-    let gen_pub = *mesa_crypto::KeyPair::from_seed(&gen_seed).public_key().as_bytes();
-    let live_pub = *mesa_crypto::KeyPair::from_seed(&live_seed).public_key().as_bytes();
+    let gen_pub = *mesa_crypto::KeyPair::from_seed(&gen_seed)
+        .public_key()
+        .as_bytes();
+    let live_pub = *mesa_crypto::KeyPair::from_seed(&live_seed)
+        .public_key()
+        .as_bytes();
 
     let mut dat = b"urbtc".to_vec();
     dat.extend_from_slice(&[0x11; 32]);
@@ -262,7 +266,10 @@ fn kelvin8_csize_urbtc_bound_pass_and_material_roundtrip() {
     let parsed = suite_c::parse_pass_csize(&pass, urbtc, Limits::default()).unwrap();
     let bound = BoundPass::new(parsed).unwrap();
     // Pinned cross-repo vector matching Shrine gw_pass/derive_peer_id & check-gw-regtest.
-    assert_eq!(bound.name(), PeerId(0x4809_a14c_c965_c67d_42b4_9e27_db7d_8428));
+    assert_eq!(
+        bound.name(),
+        PeerId(0x4809_a14c_c965_c67d_42b4_9e27_db7d_8428)
+    );
     let parsed_ring = suite_c::parse_current_ring_csize(&ring, urbtc, Limits::default()).unwrap();
     bound.check_ring(&parsed_ring).unwrap();
 

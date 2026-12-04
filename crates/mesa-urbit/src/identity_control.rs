@@ -201,8 +201,7 @@ pub fn screen(
         } else {
             let full = suite_c::reconstruct_csize_pass_from_atom(&pass, tag, limits)
                 .map_err(|_| Error::Shape)?;
-            let parsed =
-                suite_c::parse_pass_csize(&full, tag, limits).map_err(|_| Error::Shape)?;
+            let parsed = suite_c::parse_pass_csize(&full, tag, limits).map_err(|_| Error::Shape)?;
             let bound = BoundPass::new(parsed).map_err(|_| Error::Encoding)?;
             (verify_bound(bound)?, full.into())
         };

@@ -172,7 +172,8 @@ impl ProofProfile {
             };
             let (key, evidence) = open.pass.with_bytes(|bytes| match framing {
                 Some(suite_c::Framing::Mat) => {
-                    let parsed = suite_c::parse_pass(bytes, tag, limits).map_err(|_| Error::Shape)?;
+                    let parsed =
+                        suite_c::parse_pass(bytes, tag, limits).map_err(|_| Error::Shape)?;
                     let bound = BoundPass::new(parsed).map_err(|_| Error::Shape)?;
                     Ok((verify_bound(bound)?, None))
                 }

@@ -13,7 +13,15 @@ pub fn suite_c_candidate(
     rift: u32,
     limits: suite_c::Limits,
 ) -> Result<Candidate, Error> {
-    suite_c_candidate_with_framing(pass, domain, expected, life, rift, limits, suite_c::Framing::Mat)
+    suite_c_candidate_with_framing(
+        pass,
+        domain,
+        expected,
+        life,
+        rift,
+        limits,
+        suite_c::Framing::Mat,
+    )
 }
 
 pub fn suite_c_candidate_with_framing(
@@ -57,7 +65,15 @@ pub fn suite_c_material(
     rift: u32,
     limits: suite_c::Limits,
 ) -> Result<mesa_keys::Material, mesa_keys::Error> {
-    suite_c_material_with_framing(ring, domain, expected, life, rift, limits, suite_c::Framing::Mat)
+    suite_c_material_with_framing(
+        ring,
+        domain,
+        expected,
+        life,
+        rift,
+        limits,
+        suite_c::Framing::Mat,
+    )
 }
 
 pub fn suite_c_material_with_framing(
@@ -90,9 +106,16 @@ pub fn suite_c_material_with_framing(
         .map_err(|_| Error::Invalid)?;
         bound.require_name(expected).map_err(|_| Error::Conflict)?;
         bound.check_ring(&parsed).map_err(|_| Error::Conflict)?;
-        let candidate =
-            suite_c_candidate_with_framing(pass.into(), domain, expected, life, rift, limits, framing)
-                .map_err(|_| Error::Invalid)?;
+        let candidate = suite_c_candidate_with_framing(
+            pass.into(),
+            domain,
+            expected,
+            life,
+            rift,
+            limits,
+            framing,
+        )
+        .map_err(|_| Error::Invalid)?;
         mesa_keys::Material::from_seed(candidate, parsed.live_seed())
     })
 }
