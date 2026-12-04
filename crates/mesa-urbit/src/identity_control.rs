@@ -177,33 +177,41 @@ pub fn screen(
             return Err(Error::Coordinate);
         }
         let pass = gage::atom(&n, pass, 1024)?;
-        let parsed = suite_c::parse_pass(
-            &pass,
-            DomainTag::new(domain).map_err(|_| Error::Coordinate)?,
-            suite_c::Limits {
-                max_blob_bytes: 1024,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| Error::Shape)?;
-        let bound = BoundPass::new(parsed).map_err(|_| Error::Encoding)?;
-        bound
-            .require_name(PeerId(sender))
-            .map_err(|_| Error::Coordinate)?;
-        if bound.live_key().verify(&signed, &signature).is_err()
-            && !(historical_life_one
-                && sl == 1
-                && bound.name_key().verify(&signed, &signature).is_ok())
-        {
-            return Err(Error::Encoding);
-        }
+        let tag = DomainTag::new(domain).map_err(|_| Error::Coordinate)?;
+        let limits = suite_c::Limits {
+            max_blob_bytes: 1024,
+            ..Default::default()
+        };
+        let verify_bound = |bound: BoundPass<'_>| -> Result<[u8; 32], Error> {
+            bound
+                .require_name(PeerId(sender))
+                .map_err(|_| Error::Coordinate)?;
+            if bound.live_key().verify(&signed, &signature).is_err()
+                && !(historical_life_one
+                    && sl == 1
+                    && bound.name_key().verify(&signed, &signature).is_ok())
+            {
+                return Err(Error::Encoding);
+            }
+            Ok(*bound.live_key().as_bytes())
+        };
+        let (public_key, evidence) = if let Ok(parsed) = suite_c::parse_pass(&pass, tag, limits) {
+            let bound = BoundPass::new(parsed).map_err(|_| Error::Encoding)?;
+            (verify_bound(bound)?, pass.into())
+        } else {
+            let full = suite_c::reconstruct_csize_pass_from_atom(&pass, tag, limits)
+                .map_err(|_| Error::Shape)?;
+            let parsed = suite_c::parse_pass_csize(&full, tag, limits).map_err(|_| Error::Shape)?;
+            let bound = BoundPass::new(parsed).map_err(|_| Error::Encoding)?;
+            (verify_bound(bound)?, full.into())
+        };
         Ok(Candidate {
             peer: sender,
             life: sl,
             rift,
             domain: domain.into(),
-            public_key: *bound.live_key().as_bytes(),
-            evidence: pass.into(),
+            public_key,
+            evidence,
         })
     })
 }

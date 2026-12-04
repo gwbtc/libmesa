@@ -259,3 +259,121 @@ fn accepted_mutations_remain_bounded_unverified_claims() {
         }
     }
 }
+
+fn build_csize_blob(tag: u8, k1: [u8; 32], k2: [u8; 32], dat: &[u8], xtr: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(tag);
+    out.extend_from_slice(&k1);
+    out.extend_from_slice(&k2);
+    suite_c::encode_csize(dat.len(), &mut out);
+    out.extend_from_slice(dat);
+    suite_c::encode_csize(xtr.len(), &mut out);
+    out.extend_from_slice(xtr);
+    out
+}
+
+#[test]
+fn kelvin8_csize_framing_enforces_canonical_csize_5char_domain_and_atom_recovery() {
+    let urbtc = DomainTag::new("urbtc").unwrap();
+    let mut dat = b"urbtc".to_vec();
+    dat.extend_from_slice(&[0x11; 32]); // txid
+    dat.extend_from_slice(&1u32.to_le_bytes()); // vout
+    dat.extend_from_slice(&500u64.to_le_bytes()); // offset (trailing zeros!)
+    let xtr = vec![8u8, 1u8, 0xaa, 0xbb, 0x00, 0x00]; // kelvin 8 + trailing zeros
+
+    let pass_bytes = build_csize_blob(b'c', [0x22; 32], [0x33; 32], &dat, &xtr);
+    let parsed = suite_c::parse_pass_csize(&pass_bytes, urbtc, Limits::default()).unwrap();
+    assert_eq!(parsed.claims().framing(), suite_c::Framing::Csize);
+    assert_eq!(parsed.claims().domain(), urbtc);
+    assert_eq!(parsed.genesis_key(), &[0x22; 32]);
+    assert_eq!(parsed.live_key(), &[0x33; 32]);
+    assert_eq!(parsed.claims().dat().len(), dat.len() * 8);
+    assert_eq!(parsed.claims().domain_tail().len(), 44 * 8);
+    assert_eq!(parsed.claims().evidence().len(), xtr.len() * 8);
+
+    // Must never parse as mat-framed pass.
+    assert!(suite_c::parse_pass(&pass_bytes, urbtc, Limits::default()).is_err());
+
+    // Wrong domain fails closed.
+    assert_eq!(
+        suite_c::parse_pass_csize(
+            &pass_bytes,
+            DomainTag::new("gwbtc").unwrap(),
+            Limits::default()
+        )
+        .unwrap_err(),
+        Error::DomainMismatch
+    );
+
+    // Lowercase-leading alphanumeric 5-byte domains (including digits in 1..5) succeed.
+    let d_digits = DomainTag::new("a1b2c").unwrap();
+    let ok_digits = build_csize_blob(b'c', [0x22; 32], [0x33; 32], b"a1b2c", &[]);
+    assert_eq!(
+        suite_c::parse_pass_csize(&ok_digits, d_digits, Limits::default())
+            .unwrap()
+            .claims()
+            .domain(),
+        d_digits
+    );
+
+    // Non-5-byte, hyphenated, uppercase, or digit-leading domains fail closed.
+    for bad in [
+        b"ur-tc".as_slice(),
+        b"urbt".as_slice(),
+        b"Ab123".as_slice(),
+        b"abC12".as_slice(),
+        b"1abcd".as_slice(),
+    ] {
+        let blob = build_csize_blob(b'c', [0x22; 32], [0x33; 32], bad, &[]);
+        assert_eq!(
+            suite_c::parse_pass_csize(&blob, urbtc, Limits::default()).unwrap_err(),
+            Error::InvalidDomain
+        );
+    }
+
+    // Non-minimal csize (0xfd for len 5) fails closed.
+    let mut nonmin = vec![b'c'];
+    nonmin.extend_from_slice(&[0x22; 32]);
+    nonmin.extend_from_slice(&[0x33; 32]);
+    nonmin.extend_from_slice(&[0xfd, 5, 0]);
+    nonmin.extend_from_slice(b"urbtc");
+    nonmin.push(0);
+    assert_eq!(
+        suite_c::parse_pass_csize(&nonmin, urbtc, Limits::default()).unwrap_err(),
+        Error::NonCanonical
+    );
+
+    // Trailing bytes fail closed.
+    let mut extra = pass_bytes.clone();
+    extra.push(0x42);
+    assert_eq!(
+        suite_c::parse_pass_csize(&extra, urbtc, Limits::default()).unwrap_err(),
+        Error::NonCanonical
+    );
+
+    // Atom stripping + reconstruction recovers exact trailing zeros across all shapes:
+    // 1) non-empty xtr ending in zeros
+    // 2) empty onboarding xtr (ends in 0x00)
+    // 3) dat ending in 8 zeros (off = 0) + empty xtr (9 trailing zero bytes stripped!)
+    // 4) >252-byte xtr (0xfd prefix) ending in zeros
+    let mut dat_zero_off = b"urbtc".to_vec();
+    dat_zero_off.extend_from_slice(&[0x44; 32]);
+    dat_zero_off.extend_from_slice(&0u32.to_le_bytes());
+    dat_zero_off.extend_from_slice(&0u64.to_le_bytes());
+    let mut big_xtr = vec![8u8];
+    big_xtr.resize(300, 0);
+    for full in [
+        pass_bytes.clone(),
+        build_csize_blob(b'c', [0x22; 32], [0x33; 32], &dat, &[]),
+        build_csize_blob(b'c', [0x22; 32], [0x33; 32], &dat_zero_off, &[]),
+        build_csize_blob(b'c', [0x22; 32], [0x33; 32], &dat, &big_xtr),
+    ] {
+        let mut stripped = full.clone();
+        while stripped.last() == Some(&0) {
+            stripped.pop();
+        }
+        let recovered =
+            suite_c::reconstruct_csize_pass_from_atom(&stripped, urbtc, Limits::default()).unwrap();
+        assert_eq!(recovered, full);
+    }
+}
