@@ -296,22 +296,40 @@ fn kelvin8_csize_framing_enforces_canonical_csize_5char_domain_and_atom_recovery
 
     // Wrong domain fails closed.
     assert_eq!(
-        suite_c::parse_pass_csize(&pass_bytes, DomainTag::new("gwbtc").unwrap(), Limits::default())
-            .unwrap_err(),
+        suite_c::parse_pass_csize(
+            &pass_bytes,
+            DomainTag::new("gwbtc").unwrap(),
+            Limits::default()
+        )
+        .unwrap_err(),
         Error::DomainMismatch
     );
 
-    // Non-5-char or non-alnum domain fails closed.
-    let bad_dom = build_csize_blob(b'c', [0x22; 32], [0x33; 32], b"ur-tc", &[]);
+    // Lowercase-leading alphanumeric 5-byte domains (including digits in 1..5) succeed.
+    let d_digits = DomainTag::new("a1b2c").unwrap();
+    let ok_digits = build_csize_blob(b'c', [0x22; 32], [0x33; 32], b"a1b2c", &[]);
     assert_eq!(
-        suite_c::parse_pass_csize(&bad_dom, urbtc, Limits::default()).unwrap_err(),
-        Error::InvalidDomain
+        suite_c::parse_pass_csize(&ok_digits, d_digits, Limits::default())
+            .unwrap()
+            .claims()
+            .domain(),
+        d_digits
     );
-    let short_dat = build_csize_blob(b'c', [0x22; 32], [0x33; 32], b"urbt", &[]);
-    assert_eq!(
-        suite_c::parse_pass_csize(&short_dat, urbtc, Limits::default()).unwrap_err(),
-        Error::InvalidDomain
-    );
+
+    // Non-5-byte, hyphenated, uppercase, or digit-leading domains fail closed.
+    for bad in [
+        b"ur-tc".as_slice(),
+        b"urbt".as_slice(),
+        b"Ab123".as_slice(),
+        b"abC12".as_slice(),
+        b"1abcd".as_slice(),
+    ] {
+        let blob = build_csize_blob(b'c', [0x22; 32], [0x33; 32], bad, &[]);
+        assert_eq!(
+            suite_c::parse_pass_csize(&blob, urbtc, Limits::default()).unwrap_err(),
+            Error::InvalidDomain
+        );
+    }
 
     // Non-minimal csize (0xfd for len 5) fails closed.
     let mut nonmin = vec![b'c'];

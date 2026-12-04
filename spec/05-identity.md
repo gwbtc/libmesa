@@ -120,12 +120,32 @@ requesting verification. Everything after that field, and the meaning of
 `xtr`, belongs to the domain. Kelvin 9 and a spawn satpoint are `%gw-btc`
 fields, not universal suite-C fields.
 
-For `%gw-btc`, the current format is:
+For `%gw-btc`, the legacy Kelvin-9 `mat`/`jam` format is:
 
 ```text
 dat = mat(%gw-btc) ++ mat(9) ++ mat(jam(spawn-satpoint))
 xtr = jam(custody-log)
 ```
+
+For Kelvin-8 binary (`csize`) framing (used by Shrine's `urbtc` profile), `pass`
+and current `ring` replace `mat(dat) | xtr` with canonical Bitcoin CompactSize
+length prefixes and a fixed 5-byte lowercase domain tag (`[a-z][a-z0-9]{4}`,
+matching `DomainTag` without hyphens):
+
+```text
+public pass:  'c' | ugn[32] | cry[32] | csize(len(dat)) | dat | csize(len(xtr)) | xtr
+private ring: 'C' | kes[32] | ugn[32] | csize(len(dat)) | dat | csize(len(xtr)) | xtr
+dat:          domain[5] ("urbtc") | domain_tail...
+xtr:          "" (onboarding) | 0x08 (kelvin) | custody_log
+```
+
+Both framing profiles share the same Suite-C Ed25519 name derivation (`+nam` /
+`+fig` over minimal-atom `ugn || atom_bytes(dat)`), while keeping strict framing
+separation (`Framing::Mat` vs `Framing::Csize`). Because `dat` bytes change
+between Kelvin 9 and Kelvin 8, cross-profile comparisons are incompatible by
+design. When transported inside Mesa proof or signed-open atoms, the entire
+encoded marked proof (not only the raw pass) remains subject to the 1,024-byte
+single-fragment limit.
 
 The domain parser must re-encode and compare `dat` to reject noncanonical
 representations and trailing data. A foreign domain version is unevaluable;

@@ -269,9 +269,8 @@ fn kelvin8_urbtc_csize_first_contact_proof_preserves_canonical_pass_bytes() {
     pass.extend_from_slice(&xtr);
 
     let urbtc = DomainTag::new("urbtc").unwrap();
-    let bound =
-        BoundPass::new(suite_c::parse_pass_csize(&pass, urbtc, Limits::default()).unwrap())
-            .unwrap();
+    let bound = BoundPass::new(suite_c::parse_pass_csize(&pass, urbtc, Limits::default()).unwrap())
+        .unwrap();
     let sender = bound.name().0;
     let receiver: u128 = (1u128 << 80) | 0x42;
 
@@ -343,4 +342,56 @@ fn kelvin8_urbtc_csize_first_contact_proof_preserves_canonical_pass_bytes() {
         ..profile
     };
     assert!(wrong_domain.screen_proof(&wire_bytes).is_err());
+}
+
+#[test]
+fn kelvin8_urbtc_csize_identity_control_screen_preserves_canonical_pass_bytes() {
+    use mesa_crypto::{sha256, KeyPair};
+    use mesa_identity::suite_c::{self, crypto::BoundPass, Limits};
+    use mesa_urbit::identity_control;
+    use mesa_wire::DomainTag;
+
+    let gen_seed = sha256(b"urbtc-idctrl-genesis");
+    let live_seed = sha256(b"urbtc-idctrl-live");
+    let gen_kp = KeyPair::from_seed(&gen_seed);
+    let live_kp = KeyPair::from_seed(&live_seed);
+
+    let mut dat = b"urbtc".to_vec();
+    dat.extend_from_slice(&[0x55; 32]);
+    dat.extend_from_slice(&0u32.to_le_bytes());
+    dat.extend_from_slice(&0u64.to_le_bytes()); // trailing zeros in dat
+    let xtr = vec![8u8, 1u8, 0xca, 0xfe, 0x00, 0x00, 0x00]; // trailing zeros in xtr
+
+    let mut pass = Vec::new();
+    pass.push(b'c');
+    pass.extend_from_slice(gen_kp.public_key().as_bytes());
+    pass.extend_from_slice(live_kp.public_key().as_bytes());
+    suite_c::encode_csize(dat.len(), &mut pass);
+    pass.extend_from_slice(&dat);
+    suite_c::encode_csize(xtr.len(), &mut pass);
+    pass.extend_from_slice(&xtr);
+
+    let urbtc = DomainTag::new("urbtc").unwrap();
+    let bound = BoundPass::new(suite_c::parse_pass_csize(&pass, urbtc, Limits::default()).unwrap())
+        .unwrap();
+    let sender = bound.name().0;
+    let receiver: u128 = (1u128 << 80) | 0x99;
+
+    let open = mesa_urbit::admission::Open {
+        pass: pass.clone().into(),
+        sender,
+        sender_life: 1,
+        receiver,
+        receiver_life: 1,
+    };
+    let wire_open = identity_control::encode(&open, &live_kp).unwrap();
+    let candidate = identity_control::screen(&wire_open, receiver, 1, 0, "urbtc", false).unwrap();
+    assert_eq!(candidate.peer, sender);
+    assert_eq!(candidate.domain, "urbtc");
+    assert_eq!(candidate.life, 1);
+    assert_eq!(candidate.public_key, *live_kp.public_key().as_bytes());
+    assert_eq!(candidate.evidence.to_vec(), pass);
+
+    // Wrong domain fails closed.
+    assert!(identity_control::screen(&wire_open, receiver, 1, 0, "altpk", false).is_err());
 }

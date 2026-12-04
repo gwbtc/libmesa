@@ -3,7 +3,7 @@
 //! - Urbit `mat` framing (pinned in spec/05-identity.md):
 //!   Pass: 'c' | genesis-public[32] | live-public[32] | mat(dat) | evidence.
 //!   Ring: 'C' | live-seed[32] | genesis-public[32] | mat(dat) | evidence.
-//! - Kelvin-8 `csize` framing (Bitcoin CompactSize + fixed 5-char ASCII alnum domain):
+//! - Kelvin-8 `csize` framing (Bitcoin CompactSize + fixed 5-byte `[a-z][a-z0-9]{4}` domain):
 //!   Pass: 'c' | genesis-public[32] | live-public[32] | csize(dat) | dat | csize(xtr) | xtr.
 //!   Ring: 'C' | live-seed[32] | genesis-public[32] | csize(dat) | dat | csize(xtr) | xtr.
 //!   where `dat = domain[5] | domain_tail`.
@@ -21,7 +21,7 @@ pub enum Framing {
     #[default]
     Mat,
     /// Canonical Bitcoin CompactSize `csize(dat) || dat || csize(xtr) || xtr`
-    /// with a fixed 5-byte ASCII alphanumeric domain prefix in `dat`.
+    /// with a fixed 5-byte lowercase `[a-z][a-z0-9]{4}` domain prefix in `dat`.
     Csize,
 }
 
@@ -283,8 +283,18 @@ fn read_csize_padded(bytes: &[u8], pos: usize) -> Result<(usize, usize), Error> 
     Ok((len, consumed))
 }
 
+/// Validate a fixed 5-byte Kelvin-8 domain tag (`[a-z][a-z0-9]{4}`).
+///
+/// Matches `DomainTag`'s lowercase ASCII grammar (without hyphens) so every
+/// valid Kelvin-8 domain is representable as a `DomainTag` without
+/// normalization.
 fn check_csize_domain(slice: &[u8], expected_domain: DomainTag<'_>) -> Result<[u8; 63], Error> {
-    if slice.len() != 5 || !slice.iter().all(|b| b.is_ascii_alphanumeric()) {
+    if slice.len() != 5
+        || !slice[0].is_ascii_lowercase()
+        || !slice[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
         return Err(Error::InvalidDomain);
     }
     let text = std::str::from_utf8(slice).map_err(|_| Error::InvalidDomain)?;
@@ -345,7 +355,10 @@ fn claims_csize<'a>(
         framing: Framing::Csize,
         domain,
         domain_len: 5,
-        dat: Bits::new(dat_bytes, dat_bytes.len().checked_mul(8).ok_or(Error::Limit)?)?,
+        dat: Bits::new(
+            dat_bytes,
+            dat_bytes.len().checked_mul(8).ok_or(Error::Limit)?,
+        )?,
         domain_tail: Bits::new(
             tail_bytes,
             tail_bytes.len().checked_mul(8).ok_or(Error::Limit)?,
@@ -373,8 +386,8 @@ pub fn parse_pass<'a>(
     })
 }
 
-/// Parse canonical Kelvin-8 `csize`-framed bytes with a fixed 5-character ASCII
-/// alphanumeric domain prefix inside `dat`. Keys are not curve-validated.
+/// Parse canonical Kelvin-8 `csize`-framed bytes with a fixed 5-byte lowercase
+/// `[a-z][a-z0-9]{4}` domain prefix inside `dat`. Keys are not curve-validated.
 pub fn parse_pass_csize<'a>(
     bytes: &'a [u8],
     expected_domain: DomainTag<'_>,
