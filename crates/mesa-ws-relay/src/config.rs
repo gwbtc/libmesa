@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use tokio_tungstenite::tungstenite::http::HeaderMap;
@@ -12,6 +13,7 @@ use crate::gate::MAX_PACT;
 /// Usage text printed for `--help` and after a refusal.
 pub const USAGE: &str = "\
 usage: mesa-ws-relay --listen ADDR:PORT --allow A.B.C.D:PORT[-PORT] [--allow ...]
+       [--allow-file PATH]
        [--udp-bind A.B.C.D] [--udp-ports LO-HI] [--port-quarantine-secs 120]
        [--max-sessions 64] [--max-per-ip 8]
        [--handshake-secs 5] [--max-pending 128] [--max-pending-per-ip 16]
@@ -21,8 +23,18 @@ usage: mesa-ws-relay --listen ADDR:PORT --allow A.B.C.D:PORT[-PORT] [--allow ...
        [--allow-origin ORIGIN ...] [--any-origin] [--trusted-proxy IP ...]
        [--trace] [--test-drop-every N]
 
-The --allow list is the security boundary: the relay forwards only to the
-listed IPv4 UDP targets. Deployments terminate wss:// at a reverse proxy.";
+The allowlist is the security boundary: the relay forwards only to the IPv4
+UDP targets named by --allow and by the lines of --allow-file (one
+A.B.C.D:PORT[-PORT] per line; blank lines and # comments are ignored). At
+least one of the two is required. SIGHUP re-reads the file: sessions to
+targets still listed stay open, sessions to targets no longer listed are
+closed, and a file that cannot be read or parsed leaves the old list in force.
+Deployments terminate wss:// at a reverse proxy.";
+
+/// The most entries one `--allow-file` may hold.
+pub const MAX_ALLOW_FILE_ENTRIES: usize = 4096;
+/// The largest `--allow-file`, in bytes.
+pub const MAX_ALLOW_FILE_BYTES: u64 = 1 << 20;
 
 /// An inclusive port range. A single port has `first == last`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,12 +119,57 @@ impl FromStr for Allow {
     }
 }
 
+/// Parse the text of an `--allow-file`: one `A.B.C.D:PORT[-PORT]` per line.
+/// Everything from a `#` to the end of its line is a comment; blank lines are
+/// skipped. An error names the offending line and nothing is returned.
+pub fn parse_allow_file(text: &str) -> Result<Vec<Allow>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let entry = line.split('#').next().unwrap_or("").trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if out.len() == MAX_ALLOW_FILE_ENTRIES {
+            return Err(format!(
+                "allow file: more than {MAX_ALLOW_FILE_ENTRIES} entries"
+            ));
+        }
+        let allow = Allow::from_str(entry)
+            .map_err(|e| format!("allow file line {}: {}", i + 1, strip_flag(&e)))?;
+        out.push(allow);
+    }
+    Ok(out)
+}
+
+/// `Allow::from_str` words its errors for the command line.
+fn strip_flag(e: &str) -> &str {
+    e.strip_prefix("--allow ").unwrap_or(e)
+}
+
+/// The target to use when the client names none: only when `list` is exactly
+/// one single address.
+pub fn default_target(list: &[Allow]) -> Option<SocketAddrV4> {
+    match list {
+        [only] => only.single(),
+        _ => None,
+    }
+}
+
+/// Whether `list` names `target`.
+pub fn allows(list: &[Allow], target: SocketAddrV4) -> bool {
+    list.iter().any(|a| a.contains(target))
+}
+
 /// Relay configuration. Every field has the documented default except
-/// `listen` and `allow`, which are required.
+/// `listen`, which is required, and `allow` and `allow_file`, of which at
+/// least one is required.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// The `--allow` entries of the command line. They never change.
     pub allow: Vec<Allow>,
+    /// `--allow-file`: more entries, re-read on demand ([`Config::load_allow`]).
+    pub allow_file: Option<PathBuf>,
     pub udp_bind: Ipv4Addr,
     pub udp_ports: Option<PortRange>,
     pub port_quarantine_secs: u64,
@@ -142,6 +199,7 @@ impl Config {
         Self {
             listen,
             allow,
+            allow_file: None,
             udp_bind: Ipv4Addr::UNSPECIFIED,
             udp_ports: None,
             port_quarantine_secs: 120,
@@ -206,6 +264,12 @@ impl Config {
                     )
                 }
                 "--allow" => allow.push(value.parse()?),
+                "--allow-file" => {
+                    if value.is_empty() {
+                        return Err("--allow-file needs a path".into());
+                    }
+                    c.allow_file = Some(PathBuf::from(value))
+                }
                 "--udp-bind" => {
                     c.udp_bind = Ipv4Addr::from_str(&value)
                         .map_err(|_| format!("--udp-bind {value:?}: not an IPv4 literal"))?
@@ -248,31 +312,72 @@ impl Config {
         c.listen = listen.ok_or("--listen is required")?;
         c.allow = allow;
         c.validate()?;
+        // Refuse to start on an allow file that cannot be used.
+        c.load_allow()?;
         Ok(c)
+    }
+
+    /// The start-up refusals for one allowlist entry, without a prefix that
+    /// says where the entry came from.
+    fn check_allow(&self, a: &Allow) -> Result<(), String> {
+        let s = format!("{}:{}-{}", a.ip, a.ports.first, a.ports.last);
+        if a.ip.is_unspecified() || a.ip.is_broadcast() || a.ip.is_multicast() {
+            return Err(format!("{s}: unspecified, broadcast or multicast target"));
+        }
+        if ip_overlap(a.ip, self.listen.ip()) && a.ports.contains(self.listen.port()) {
+            return Err(format!("{s} overlaps --listen {}", self.listen));
+        }
+        if let Some(pool) = self.udp_ports {
+            if ip_overlap(a.ip, IpAddr::V4(self.udp_bind)) && a.ports.overlaps(&pool) {
+                return Err(format!("{s} overlaps --udp-ports"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The allowlist in force: the `--allow` entries, then the entries of
+    /// `--allow-file` as it reads now. Every file entry passes the same
+    /// refusals as an `--allow` entry. Any error (unreadable file, bad line,
+    /// refused entry) returns no list at all, so a caller that reloads keeps
+    /// the list it had. A file that holds no entries is allowed: the relay
+    /// then forwards only to the `--allow` entries, or to nothing.
+    pub fn load_allow(&self) -> Result<Vec<Allow>, String> {
+        let mut list = self.allow.clone();
+        let Some(path) = &self.allow_file else {
+            return Ok(list);
+        };
+        let shown = path.display();
+        let meta = std::fs::metadata(path).map_err(|e| format!("--allow-file {shown}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("--allow-file {shown}: not a regular file"));
+        }
+        if meta.len() > MAX_ALLOW_FILE_BYTES {
+            return Err(format!(
+                "--allow-file {shown}: larger than {MAX_ALLOW_FILE_BYTES} bytes"
+            ));
+        }
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("--allow-file {shown}: {e}"))?;
+        let entries = parse_allow_file(&text).map_err(|e| format!("--allow-file {shown}: {e}"))?;
+        for a in &entries {
+            self.check_allow(a)
+                .map_err(|e| format!("--allow-file {shown}: {e}"))?;
+        }
+        list.extend(entries);
+        Ok(list)
     }
 
     /// The start-up refusals of doc/26 §6.1.
     pub fn validate(&self) -> Result<(), String> {
-        if self.allow.is_empty() {
+        if self.allow.is_empty() && self.allow_file.is_none() {
             return Err(
-                "at least one --allow is required; the allowlist is the security boundary".into(),
+                "at least one --allow is required (or an --allow-file); the allowlist is the \
+                 security boundary"
+                    .into(),
             );
         }
         for a in &self.allow {
-            let s = format!("{}:{}-{}", a.ip, a.ports.first, a.ports.last);
-            if a.ip.is_unspecified() || a.ip.is_broadcast() || a.ip.is_multicast() {
-                return Err(format!(
-                    "--allow {s}: unspecified, broadcast or multicast target"
-                ));
-            }
-            if ip_overlap(a.ip, self.listen.ip()) && a.ports.contains(self.listen.port()) {
-                return Err(format!("--allow {s} overlaps --listen {}", self.listen));
-            }
-            if let Some(pool) = self.udp_ports {
-                if ip_overlap(a.ip, IpAddr::V4(self.udp_bind)) && a.ports.overlaps(&pool) {
-                    return Err(format!("--allow {s} overlaps --udp-ports"));
-                }
-            }
+            self.check_allow(a).map_err(|e| format!("--allow {e}"))?;
         }
         if self.any_origin && !self.allow_origin.is_empty() {
             return Err("--any-origin and --allow-origin are mutually exclusive".into());
@@ -310,17 +415,15 @@ impl Config {
         Ok(())
     }
 
-    /// The target to use when the client names none: only when the allowlist
-    /// is exactly one single address.
+    /// [`default_target`] over the `--allow` entries alone. The running
+    /// relay asks its current list instead, which includes `--allow-file`.
     pub fn default_target(&self) -> Option<SocketAddrV4> {
-        match self.allow.as_slice() {
-            [only] => only.single(),
-            _ => None,
-        }
+        default_target(&self.allow)
     }
 
+    /// [`allows`] over the `--allow` entries alone.
     pub fn allows(&self, target: SocketAddrV4) -> bool {
-        self.allow.iter().any(|a| a.contains(target))
+        allows(&self.allow, target)
     }
 }
 
@@ -736,6 +839,129 @@ mod tests {
         assert!(c.allows("127.0.0.1:39345".parse().unwrap()));
         assert!(!c.allows("127.0.0.1:39321".parse().unwrap()));
         assert_eq!(c.default_target(), None);
+    }
+
+    #[test]
+    fn allow_file_text() {
+        let list = parse_allow_file(
+            "# hosts\n\n127.0.0.1:39320\n  10.0.0.5:39320-39329   # a range\r\n\t\n#127.0.0.9:1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            list,
+            vec![
+                "127.0.0.1:39320".parse().unwrap(),
+                "10.0.0.5:39320-39329".parse().unwrap()
+            ]
+        );
+        assert_eq!(parse_allow_file("").unwrap(), vec![]);
+        assert_eq!(parse_allow_file("# nothing\n\n").unwrap(), vec![]);
+        // One bad line refuses the whole file and names the line.
+        let e = parse_allow_file("127.0.0.1:39320\nlocalhost:39320\n").unwrap_err();
+        assert!(e.contains("line 2") && e.contains("IPv4"), "{e}");
+        let e = parse_allow_file("127.0.0.1:39320 127.0.0.1:39321\n").unwrap_err();
+        assert!(e.contains("line 1"), "{e}");
+        let e = parse_allow_file("127.0.0.1:0\n").unwrap_err();
+        assert!(e.contains("line 1") && e.contains("bad port"), "{e}");
+        // The entry cap.
+        let many = "10.0.0.1:5\n".repeat(MAX_ALLOW_FILE_ENTRIES);
+        assert_eq!(
+            parse_allow_file(&many).unwrap().len(),
+            MAX_ALLOW_FILE_ENTRIES
+        );
+        let e = parse_allow_file(&format!("{many}10.0.0.1:5\n")).unwrap_err();
+        assert!(e.contains("more than"), "{e}");
+    }
+
+    /// A file under the system temporary directory, removed on drop.
+    struct TempFile(std::path::PathBuf);
+    impl TempFile {
+        fn new(name: &str, text: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "mesa-ws-relay-config-{}-{name}",
+                std::process::id()
+            ));
+            std::fs::write(&path, text).unwrap();
+            Self(path)
+        }
+        fn arg(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn allow_file_flag() {
+        let listen = ["--listen", "127.0.0.1:39300"];
+        let with = |extra: &[&str]| Config::parse(listen.iter().chain(extra.iter()));
+        // The file alone satisfies "an allowlist is required".
+        let one = TempFile::new("one", "127.0.0.1:39320\n");
+        let c = with(&["--allow-file", one.arg()]).unwrap();
+        assert!(c.allow.is_empty());
+        let list = c.load_allow().unwrap();
+        assert_eq!(list, vec!["127.0.0.1:39320".parse().unwrap()]);
+        assert_eq!(
+            default_target(&list),
+            Some("127.0.0.1:39320".parse().unwrap())
+        );
+        assert!(allows(&list, "127.0.0.1:39320".parse().unwrap()));
+        assert!(!allows(&list, "127.0.0.1:39321".parse().unwrap()));
+        // --allow entries come first and the file adds to them.
+        let c = with(&["--allow", "10.0.0.1:7", "--allow-file", one.arg()]).unwrap();
+        let list = c.load_allow().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(default_target(&list), None, "two entries: `to` is required");
+        // The file is read again on every call.
+        std::fs::write(&one.0, "127.0.0.1:39320\n127.0.0.1:39321\n").unwrap();
+        assert_eq!(c.load_allow().unwrap().len(), 3);
+        // An empty file is an empty list, not an error.
+        let empty = TempFile::new("empty", "# no hosts yet\n");
+        let c = with(&["--allow-file", empty.arg()]).unwrap();
+        assert_eq!(c.load_allow().unwrap(), vec![]);
+
+        let refused = |args: &[&str], needle: &str| {
+            let e = with(args).expect_err(&format!("{args:?} must be refused"));
+            assert!(e.contains(needle), "{args:?}: {e:?} lacks {needle:?}");
+        };
+        // Neither --allow nor --allow-file.
+        refused(&[], "--allow is required");
+        // A missing file, a directory, a bad line.
+        refused(&["--allow-file", "/nonexistent/mesa-allow"], "--allow-file");
+        refused(
+            &["--allow-file", std::env::temp_dir().to_str().unwrap()],
+            "not a regular file",
+        );
+        let bad = TempFile::new("bad", "127.0.0.1:39320\nexample.org:1\n");
+        refused(&["--allow-file", bad.arg()], "line 2");
+        // File entries pass the same refusals as --allow entries.
+        let zero = TempFile::new("zero", "0.0.0.0:39320\n");
+        refused(
+            &["--allow-file", zero.arg()],
+            "unspecified, broadcast or multicast",
+        );
+        let own = TempFile::new("own", "127.0.0.1:39290-39310\n");
+        refused(&["--allow-file", own.arg()], "overlaps --listen");
+        let pool = TempFile::new("pool", "127.0.0.1:39315\n");
+        refused(
+            &[
+                "--allow-file",
+                pool.arg(),
+                "--udp-bind",
+                "127.0.0.1",
+                "--udp-ports",
+                "39310-39319",
+            ],
+            "overlaps --udp-ports",
+        );
+        refused(
+            &["--allow-file", one.arg(), "--allow-file", one.arg()],
+            "twice",
+        );
+        refused(&["--allow-file", ""], "needs a path");
     }
 
     fn xff(values: &[&str]) -> HeaderMap {

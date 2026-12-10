@@ -7,7 +7,8 @@
 //   1. prints runScript() (the determinism exchange; compare with
 //      `cargo run -p mesa-wasm --example script`), and checks its digest
 //      against the optional second argument;
-//   2. mints, round-trips and rejects identities through the JS API;
+//   2. mints, round-trips and rejects identities through the JS API, and
+//      decodes a public page with decodePublicBytes;
 //   3. runs two MesaPeers over an in-memory wire through the JS API, as the
 //      host loop does (sends first, commit -> confirm, deliver -> decide).
 // Exits non-zero on any failure.
@@ -52,6 +53,29 @@ try {
   refused = !String(e.message).includes(hex(a.ring.slice(33, 65)));
 }
 check(refused, "foreign-layout ring refused without echoing bytes");
+
+// 2b. decodePublicBytes: the page a public read of an Urbit %grow returns.
+{
+  // jam([%noun %octs 4 0x201]) as vere prints it: width 4 over two bytes.
+  const page = Uint8Array.from(Buffer.from("01dfedadce1df0dfc6e8e661820a10", "hex"));
+  const bytes = wasm.decodePublicBytes(page);
+  check(bytes instanceof Uint8Array && hex(bytes) === "01020000", "decodePublicBytes returns width bytes, zero bytes kept");
+  const refuses = (input) => {
+    try {
+      wasm.decodePublicBytes(input);
+      return false;
+    } catch (e) {
+      return String(e.message).includes("public page");
+    }
+  };
+  // [%json %octs 4 ..], raw bytes, and nothing at all.
+  check(
+    refuses(Uint8Array.from(Buffer.from("015f6deecd1df0dfc6e8e661029f62462a0e", "hex"))) &&
+      refuses(Uint8Array.of(1, 2, 3, 4)) &&
+      refuses(new Uint8Array(0)),
+    "decodePublicBytes refuses another mark, raw bytes and an empty page",
+  );
+}
 
 // 3. Two peers over an in-memory wire.
 const config = (other) =>

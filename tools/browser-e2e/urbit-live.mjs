@@ -5,7 +5,10 @@
 //   node tools/browser-e2e/urbit-live.mjs boot      # create + configure the pier, then stop it
 //   node tools/browser-e2e/urbit-live.mjs node      # node host loop (web/mesa-host.js) scenarios
 //   node tools/browser-e2e/urbit-live.mjs browser   # headless Chromium driving web/test.html
-//   node tools/browser-e2e/urbit-live.mjs all       # boot if the pier is missing, then node, browser
+//   node tools/browser-e2e/urbit-live.mjs tail      # a guest of another domain: dat tail, evidence, 704 B pass, the one-fragment ceiling
+//   node tools/browser-e2e/urbit-live.mjs rewrap    # restart a guest with its ring re-wrapped around new evidence
+//   node tools/browser-e2e/urbit-live.mjs all       # boot if the pier is missing, then node, browser, tail, rewrap
+//   node tools/browser-e2e/urbit-live.mjs config    # print the resolved paths and ports, start nothing
 //
 // Environment (see doc/26 §9 Gate D for how to obtain each input):
 //   MESA_LIVE_DIR          scratch root (required): pier, logs, urbit-evidence/
@@ -16,9 +19,16 @@
 //   MESA_E2E_PKG           wasm package directory (web/build.sh output)
 //   MESA_E2E_NODE_MODULES  node_modules holding playwright (browser mode)
 //   MESA_LIVE_LOOM         loom exponent (default 31)
+//   MESA_LIVE_PIER         the pier (default $MESA_LIVE_DIR/pier)
+//   MESA_LIVE_EVIDENCE     where logs and evidence go (default $MESA_LIVE_DIR/urbit-evidence)
+//   MESA_LIVE_TAIL_DOMAIN  the second domain, for `tail` and `rewrap` (default cheap)
 //
-// Ports (all loopback): ship Ames UDP 39400, ship HTTP 39480, gateway 39429,
-// node relay 39402 (lane 39410), browser relay 39403 (lane 39411), page 39430.
+// Ports (all loopback), each with its own variable so that two harnesses can
+// run side by side: ship Ames UDP 39400 (MESA_LIVE_PORT_AMES), ship HTTP
+// 39480 (_HTTP), gateway 39429 (_GATEWAY), node relay 39402 (_RELAY_NODE)
+// and its lane 39410 (_LANE_NODE), browser relay 39403 (_RELAY_BROWSER) and
+// its lane 39411 (_LANE_BROWSER), page 39430 (_WEB). The ship's ports are
+// given to vere on every start, so an existing pier moves with them.
 //
 // Every process is started here, tracked by PID, and stopped here. The ship
 // is stopped with SIGTERM to its king; if it has not exited after 30 s the
@@ -45,13 +55,58 @@ const ARVO = process.env.MESA_LIVE_ARVO ?? path.join(LIVE, "urbit-final/pkg/arvo
 const BIN = process.env.MESA_E2E_BIN ?? path.join(REPO, "target/release");
 const PKG = process.env.MESA_E2E_PKG ?? path.join(LIVE, "pkg");
 const LOOM = process.env.MESA_LIVE_LOOM ?? "31";
-const PIER = path.join(LIVE, "pier");
-const EVID = path.join(LIVE, "urbit-evidence");
+const PIER = path.resolve(process.env.MESA_LIVE_PIER || path.join(LIVE, "pier"));
+const EVID = path.resolve(process.env.MESA_LIVE_EVIDENCE || path.join(LIVE, "urbit-evidence"));
 const FIXTURES = path.join(HERE, "fixtures");
 
-const PORT = { ames: 39400, http: 39480, gateway: 39429, relayN: 39402, laneN: 39410, relayB: 39403, laneB: 39411, web: 39430 };
+const usageError = (text) => {
+  console.error(text);
+  process.exit(2);
+};
+/** A port from the environment, or its default. Anything but 1..65535 is refused. */
+function portFrom(name, fallback) {
+  const v = process.env[name];
+  if (v === undefined || v === "") return fallback;
+  if (!/^[1-9]\d{0,4}$/.test(v) || Number(v) > 65535) usageError(`${name}=${v}: expected a port, 1..65535`);
+  return Number(v);
+}
+const PORT = {
+  ames: portFrom("MESA_LIVE_PORT_AMES", 39400),
+  http: portFrom("MESA_LIVE_PORT_HTTP", 39480),
+  gateway: portFrom("MESA_LIVE_PORT_GATEWAY", 39429),
+  relayN: portFrom("MESA_LIVE_PORT_RELAY_NODE", 39402),
+  laneN: portFrom("MESA_LIVE_PORT_LANE_NODE", 39410),
+  relayB: portFrom("MESA_LIVE_PORT_RELAY_BROWSER", 39403),
+  laneB: portFrom("MESA_LIVE_PORT_LANE_BROWSER", 39411),
+  web: portFrom("MESA_LIVE_PORT_WEB", 39430),
+};
+{
+  // UDP: the ship's Ames port and the two lanes. TCP: everything else.
+  const clash = (names) => {
+    const seen = new Map();
+    for (const n of names) {
+      if (seen.has(PORT[n])) usageError(`ports ${seen.get(PORT[n])} and ${n} are both ${PORT[n]}`);
+      seen.set(PORT[n], n);
+    }
+  };
+  clash(["ames", "laneN", "laneB"]);
+  clash(["http", "gateway", "relayN", "relayB", "web"]);
+}
 const SHIP_TO = `127.0.0.1:${PORT.ames}`;
 const DOMAIN = "mesa-test";
+// A second PKI domain on the same ship, served by a second copy of the
+// provider fixture. Guests of this domain carry a dat tail and evidence.
+const TAIL_DOMAIN = process.env.MESA_LIVE_TAIL_DOMAIN || "cheap";
+if (!/^[a-z][a-z0-9-]{0,30}$/.test(TAIL_DOMAIN) || TAIL_DOMAIN === DOMAIN || TAIL_DOMAIN === "browser-probe") {
+  usageError(`MESA_LIVE_TAIL_DOMAIN=${TAIL_DOMAIN}: expected an agent name other than ${DOMAIN}`);
+}
+const MODES = ["boot", "configure", "node", "browser", "tail", "rewrap", "all", "config"];
+const mode = process.argv[2] ?? "all";
+if (!MODES.includes(mode)) usageError(`usage: urbit-live.mjs ${MODES.join("|")}`);
+if (mode === "config") {
+  console.log(JSON.stringify({ dir: LIVE, pier: PIER, evidence: EVID, tail_domain: TAIL_DOMAIN, ports: PORT }, null, 2));
+  process.exit(0);
+}
 const AGENT = "browser-probe";
 const PUBLIC_SMALL = `publ/1/g/x/1/${AGENT}//1/small`;
 const PUBLIC_LARGE = `publ/1/g/x/1/${AGENT}//1/large`;
@@ -215,6 +270,100 @@ const passFromKey = (key) => `63${key}${key}${MAT_DOMAIN}`;
 if (passFromKey(SHIP.key) !== SHIP.pass) throw new Error("pass layout check failed for the ship identity");
 
 const shipName = (p) => p.replace(/^~/, "");
+
+/**
+ * Ames drops a comet whose default sponsor is a galaxy before it asks any
+ * provider (+al-take-proof wants a star or a comet). The default sponsor is
+ * the name's low 16 bits, so those names end in a word whose first syllable
+ * is "doz" (a zero high byte): one seed in 256. Nothing in libmesa filters
+ * them; a minter draws another seed.
+ */
+const usableName = (p) => !/-doz[a-z]{3}$/.test(p);
+function usableSeed(domain = DOMAIN) {
+  for (;;) {
+    const seed = crypto.randomBytes(32);
+    const id = wasm.generateIdentity(seed, domain);
+    const ship = id.ship;
+    id.free();
+    if (usableName(ship)) return seed;
+  }
+}
+
+// ---- identities with a dat tail and evidence (doc/26 §4.11) ---------------------------
+//
+// The shape comet.cheap mints, assembled here bit by bit as a minter would:
+//   dat = mat(%domain) | mat(1) | mat(provider) | mat(subject)
+//   xtr = any bytes ending in 0x01, so the atom is minimal
+//   ring = 'C' | seed | genesis | mat(dat) | xtr,  pass = 'c' | genesis | live | mat(dat) | xtr
+// The provider fixture checks no evidence: it admits an exact pass.
+
+/** The bit length of q:(mat a). */
+const matBits = (a) => (a === 0n ? 1n : 2n * bitlen(bitlen(a)) + bitlen(a));
+/** Atoms laid end to end from bit 0, each as its mat. */
+function mats(atoms) {
+  let out = 0n;
+  let pos = 0n;
+  for (const a of atoms) {
+    out |= matAtom(a) << pos;
+    pos += matBits(a);
+  }
+  return out;
+}
+const tailDat = (domain, provider, subject) => mats([cord(domain), 1n, cord(provider), cord(subject)]);
+/** tag | first[32] | second[32] | mat(dat) | xtr, as bytes. */
+function layout(tag, first, second, dat, xtr) {
+  const a = BigInt(tag) | (atomOf(first) << 8n) | (atomOf(second) << 264n) | (matAtom(dat) << 520n) | (atomOf(xtr) << (520n + matBits(dat)));
+  return bytesOf(a);
+}
+/** n evidence bytes: 0x01, a pattern, and the final 0x01. */
+function evidence(n, salt) {
+  const xtr = pattern(n, salt);
+  xtr[0] = 1;
+  xtr[n - 1] = 1;
+  return xtr;
+}
+/** The evidence length that makes a pass over `dat` exactly `bytes` long. */
+const evidenceBytesFor = (dat, bytes) => bytes - Number((520n + matBits(dat)) / 8n);
+
+/**
+ * A life-1 identity in TAIL_DOMAIN for `seed`, with this tail and evidence.
+ * The ring is assembled here; the wasm module imports it and derives the
+ * pass and the name, which must agree with the layout above.
+ */
+function tailedIdentity(seed, { provider, subject, xtr }) {
+  const plain = wasm.generateIdentity(seed, TAIL_DOMAIN);
+  const key = Buffer.from(plain.liveKey, "hex");
+  plain.free();
+  const dat = tailDat(TAIL_DOMAIN, provider, subject);
+  const ring = layout(0x43, seed, key, dat, xtr);
+  const id = wasm.identityFromRing(ring, TAIL_DOMAIN);
+  const out = {
+    ship: id.ship,
+    key: id.liveKey,
+    pass: hex(id.pass),
+    ring: hex(id.ring),
+    envelope: { format: "libmesa-current-ring/v1", framing: "mat", ring: hex(id.ring), domain: TAIL_DOMAIN },
+    dat: hex(bytesOf(dat)),
+    xtr: hex(xtr),
+    layoutPass: hex(layout(0x63, key, key, dat, xtr)),
+  };
+  id.free();
+  return out;
+}
+/** A seed whose name under this tail is usable (see usableName). */
+function tailedSeed(tail) {
+  for (;;) {
+    const seed = crypto.randomBytes(32);
+    if (usableName(tailedIdentity(seed, { ...tail, xtr: evidence(86, 0) }).ship)) return seed;
+  }
+}
+/**
+ * The first-contact proof a guest serves: jam([%open-packet pass sndr 1 rcvr
+ * life]), as +al-take-proof cues it. One fragment holds 1,024 bytes.
+ */
+const proofBytes = (passHex, sender, receiver) =>
+  bytesOf(jam([cord("open-packet"), [atomOf(Buffer.from(passHex, "hex")), [sender, [1n, [receiver, 1n]]]]])).length;
+const ONE_FRAGMENT = 1024;
 
 // ---- the gateway (dawn's lamp and turf; release vere is built with unsafe-dawn) -----
 
@@ -510,7 +659,8 @@ const hexAtoms = (s) =>
 function pokeOur(name, agent, noun) {
   return control(name, strand(`;<  ~  bind:m  (poke-our %${agent} %noun !>(${noun}))\n(pure:m !>(%dispatched))\n`));
 }
-const allow = (id) => pokeOur(`allow-${shipName(id.ship).slice(0, 13)}`, "mesa-test", `[%allow ${id.ship} ${scotUx(atomOf(Buffer.from(id.pass, "hex")))}]`);
+const allow = (id, provider = DOMAIN) =>
+  pokeOur(`allow-${shipName(id.ship).slice(0, 13)}`, provider, `[%allow ${id.ship} ${scotUx(atomOf(Buffer.from(id.pass, "hex")))}]`);
 /** Hoon @ud literal: dots every three digits from the right. */
 const scotUd = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
 const sendFromShip = (name, to, bytes) =>
@@ -619,26 +769,92 @@ async function configure() {
   control("ping", strand("(pure:m !>(%ok))\n"));
   control("install-provider", fs.readFileSync(path.join(FIXTURES, "mesa-test-guest.hoon"), "utf8"), { install: "/app/mesa-test/hoon" });
   control("install-probe", fs.readFileSync(path.join(FIXTURES, "browser-probe.hoon"), "utf8"), { install: `/app/${AGENT}/hoon` });
-  control(
-    "rein",
-    strand(`;<  ~  bind:m  (poke-our %hood %kiln-rein !>([%base (my ~[[%mesa-test %.y] [%${AGENT} %.y]])]))\n(pure:m !>(%reined))\n`),
-  );
-  for (let i = 0; ; i++) {
-    const r = control(
-      "agents-running",
-      strand(
-        ";<  our=@p  bind:m  get-our\n;<  now=@da  bind:m  get-time\n" +
-          `(pure:m !>([.^(? %gu /(scot %p our)/mesa-test/(scot %da now)/$) .^(? %gu /(scot %p our)/${AGENT}/(scot %da now)/$)]))\n`,
-      ),
-    );
-    if (/%avow 0 %noun 0 0\]$/.test(r.trim())) break;
-    if (i > 60) throw new Error(`agents not running: ${r}`);
-    await sleep(2000);
-  }
+  control("install-tail-provider", fs.readFileSync(path.join(FIXTURES, "mesa-test-guest.hoon"), "utf8"), { install: `/app/${TAIL_DOMAIN}/hoon` });
+  await startAgents();
   control("select-mesa", strand(";<  ~  bind:m  (send-raw-card [%pass /mode %arvo %a %load %mesa])\n(pure:m !>(%dispatched))\n"));
   const k = kernelChecks();
   say({ event: "configured", kernel: k });
 }
+
+const AGENTS = [DOMAIN, AGENT, TAIL_DOMAIN];
+/** Is each of AGENTS running, in order? */
+function agentsRunning() {
+  const r = control(
+    "agents-running",
+    strand(
+      ";<  our=@p  bind:m  get-our\n;<  now=@da  bind:m  get-time\n" +
+        `(pure:m !>([${AGENTS.map((a) => `.^(? %gu /(scot %p our)/${a}/(scot %da now)/$)`).join(" ")}]))\n`,
+    ),
+  );
+  const m = r.trim().match(/%avow 0 %noun ((?:[01] ?)+)\]$/);
+  if (!m) throw new Error(`agents-running: ${r}`);
+  return m[1].trim().split(" ").map((x) => x === "0");
+}
+/** Rein the three fixtures on %base and wait until each one runs. */
+async function startAgents() {
+  control(
+    "rein",
+    strand(`;<  ~  bind:m  (poke-our %hood %kiln-rein !>([%base (my ~[${AGENTS.map((a) => `[%${a} %.y]`).join(" ")}])]))\n(pure:m !>(%reined))\n`),
+  );
+  for (let i = 0; ; i++) {
+    if (agentsRunning().every(Boolean)) break;
+    if (i > 60) throw new Error(`agents not running: ${AGENTS.join(" ")}`);
+    await sleep(2000);
+  }
+}
+/** Is PKI domain `dom` registered with jael and live? */
+function domainLive(dom) {
+  const r = control(
+    `dose-${dom}`,
+    strand(
+      ";<  our=@p  bind:m  get-our\n;<  now=@da  bind:m  get-time\n" +
+        `=/  liv  .^((unit ?) %j /(scot %p our)/dose/(scot %da now)/${dom})\n` +
+        "(pure:m !>(?~(liv 2 ?:(u.liv 0 1))))\n",
+    ),
+  );
+  return /%avow 0 %noun 0\]$/.test(r.trim());
+}
+/**
+ * The second domain's provider: a second copy of the provider fixture under
+ * the agent name TAIL_DOMAIN, which is what makes it that domain's verifier
+ * (jael names a domain after the agent that sent %anex). A pier configured
+ * before this fixture existed gets it here.
+ */
+async function ensureTailProvider() {
+  if (!agentsRunning()[AGENTS.indexOf(TAIL_DOMAIN)]) {
+    control("install-tail-provider", fs.readFileSync(path.join(FIXTURES, "mesa-test-guest.hoon"), "utf8"), { install: `/app/${TAIL_DOMAIN}/hoon` });
+    await startAgents();
+  }
+  for (let i = 0; !domainLive(TAIL_DOMAIN); i++) {
+    if (i > 30) throw new Error(`jael does not serve domain ${TAIL_DOMAIN}`);
+    await sleep(1000);
+  }
+}
+
+/**
+ * What jael holds for `id`: whether it knows the ship, at which life, whether
+ * the pass at that life is exactly `passHex`, and whether the ship's domain
+ * (the head of its dat) is `domain`.
+ */
+function jaelPoint(id, passHex, domain) {
+  const r = control(
+    "jael-point",
+    strand(
+      ";<  our=@p  bind:m  get-our\n;<  now=@da  bind:m  get-time\n" +
+        `=/  pon  .^((unit point:jael) %j /(scot %p our)/pynt/(scot %da now)/(scot %p ${id.ship}))\n` +
+        `=/  dom  .^((unit @tas) %j /(scot %p our)/dome/(scot %da now)/(scot %p ${id.ship}))\n` +
+        "?~  pon  (pure:m !>([1 0 1 1]))\n" +
+        "=/  key  (~(get by keys.u.pon) life.u.pon)\n" +
+        `=/  same=?  ?~(key | =(pass.u.key ${scotUx(atomOf(Buffer.from(passHex, "hex")))}))\n` +
+        `(pure:m !>([0 life.u.pon same =(dom \`%${domain})]))\n`,
+    ),
+  );
+  const m = r.trim().match(/%avow 0 %noun ([01]) (\d+) ([01]) ([01])\]$/);
+  if (!m) throw new Error(`jael-point: ${r}`);
+  return { known: m[1] === "0", life: Number(m[2]), passIs: m[3] === "0", domainIs: m[4] === "0" };
+}
+/** Lines the ship printed for a provider fixture since line index `from`. */
+const pkiLines = (from = 0) => ship.text(from).filter((t) => t.includes("%test-pki"));
 
 async function ensureShip() {
   if (!fs.existsSync(PIER)) throw new Error(`no pier at ${PIER}; run the boot step first`);
@@ -676,9 +892,9 @@ async function relayDrained(r, timeoutMs = 15000) {
   }
 }
 
-function guestConfig() {
+function guestConfig(domain = DOMAIN) {
   return {
-    domain: DOMAIN,
+    domain,
     local_life: 1,
     remote: { ship: SHIP.ship, life: 1, rift: 0, key: SHIP.key, domain: DOMAIN },
     agent: AGENT,
@@ -740,7 +956,7 @@ async function runNode() {
   fs.mkdirSync(dir, { recursive: true });
   const { FileStore } = await import("./fs-store.mjs");
   const relay = await startRelay(`relay-node-${run}`, PORT.relayN, PORT.laneN);
-  const guestId = identity(crypto.randomBytes(32));
+  const guestId = identity(usableSeed());
   c.ok(passFromKey(guestId.key) === guestId.pass, "the guest pass is 'c'|live|live|mat(%mesa-test)");
   fs.writeFileSync(path.join(dir, "guest-identity.json"), JSON.stringify({ ship: guestId.ship, key: guestId.key, pass: guestId.pass }, null, 2));
   const store = await FileStore.open(path.join(dir, "store"));
@@ -799,6 +1015,11 @@ async function runNode() {
     const expectLarge = pattern(4115, 6);
     c.ok(small?.ok && hex(decodePublic(Buffer.from(small.hex, "hex"))) === hex(expectSmall), "L3: public read of /small decodes to the exact 24 B");
     c.ok(large?.ok && hex(decodePublic(Buffer.from(large.hex, "hex"))) === hex(expectLarge), "L3: public read of /large decodes to the exact 4,115 B");
+    const viaWasm = (r) => hex(wasm.decodePublicBytes(Buffer.from(r.hex, "hex")));
+    c.ok(
+      small?.ok && large?.ok && viaWasm(small) === hex(expectSmall) && viaWasm(large) === hex(expectLarge),
+      "L3: decodePublicBytes (wasm) returns the same exact 24 B and 4,115 B from the ship's pages",
+    );
     out.read_value_bytes = { small: small?.hex?.length / 2, large: large?.hex?.length / 2 };
     out.read_value_is_plain_jam = { small: small?.hex === hex(publicValue(expectSmall)), large: large?.hex === hex(publicValue(expectLarge)) };
 
@@ -859,6 +1080,337 @@ async function runNode() {
   out.checks = c.list;
   fs.writeFileSync(path.join(dir, "summary.json"), `${JSON.stringify(out, null, 2)}\n`);
   say({ mode: "node", ok: c.failed.length === 0, failed: c.failed, dir });
+  return c.failed.length === 0;
+}
+
+// ---- a guest of another domain, with a dat tail and evidence -------------------------
+
+const TYPICAL_TAIL = { provider: "google", subject: "108204268033311374519" };
+// The widest tail comet.cheap allows: a 16-byte provider and a 128-byte subject.
+const WIDEST_TAIL = { provider: "abcdefghijklmnop", subject: "7".repeat(128) };
+
+/** A tailed identity for `seed` whose pass is exactly `bytes` long. */
+function tailedIdentityOfSize(seed, tail, bytes, salt) {
+  const dat = tailDat(TAIL_DOMAIN, tail.provider, tail.subject);
+  const id = tailedIdentity(seed, { ...tail, xtr: evidence(evidenceBytesFor(dat, bytes), salt) });
+  if (id.pass.length / 2 !== bytes) throw new Error(`pass is ${id.pass.length / 2} B, wanted ${bytes}`);
+  return id;
+}
+const publicId = (id) => ({ ship: id.ship, key: id.key, pass_bytes: id.pass.length / 2, pass: id.pass, dat: id.dat, xtr_bytes: id.xtr.length / 2 });
+/** The datagram lengths of one relay session, in order: [dir, len]. */
+const sessionDgrams = (relay, session) => relay.events("dgram").filter((l) => l.session === session).map((l) => [l.dir, l.len]);
+
+async function runTail() {
+  const c = new Checks("tail");
+  await ensureShip();
+  const run = `${Date.now()}`;
+  const dir = path.join(EVID, "tail", run);
+  fs.mkdirSync(dir, { recursive: true });
+  const { FileStore } = await import("./fs-store.mjs");
+  const shipMark0 = ship.lines.length;
+  const out = { run, ship: SHIP.ship, host_domain: DOMAIN, guest_domain: TAIL_DOMAIN, one_fragment_bytes: ONE_FRAGMENT, cases: {} };
+  let relay = null;
+  try {
+    await ensureTailProvider();
+    c.ok(domainLive(DOMAIN) && domainLive(TAIL_DOMAIN), `jael serves both %${DOMAIN} (the ship's own domain) and %${TAIL_DOMAIN}`);
+    relay = await startRelay(`relay-tail-${run}`, PORT.relayN, PORT.laneN);
+    const shipAtom = shipAtomOf(SHIP.ship);
+    const host = { name: "session", relayUrl: `ws://127.0.0.1:${PORT.relayN}/mesa`, to: SHIP_TO, config: guestConfig(TAIL_DOMAIN) };
+
+    /**
+     * One guest, one first contact. `full` adds a fragmented plea, the two
+     * public reads and a message from the ship. Returns the case record.
+     */
+    const firstContact = async (name, id, { full, salt }) => {
+      const store = path.join(dir, `${name}-store`);
+      await (await FileStore.open(store)).saveIdentity(id.envelope);
+      fs.writeFileSync(path.join(dir, `${name}-identity.json`), JSON.stringify(publicId(id), null, 2));
+      const guestAtom = shipAtomOf(id.ship);
+      const proof = proofBytes(id.pass, guestAtom, shipAtom);
+      const rec = { ...publicId(id), pass: undefined, proof_bytes: proof };
+      out.cases[name] = rec;
+      c.ok(id.pass === id.layoutPass, `${name}: the wasm pass is 'c'|key|key|mat(dat)|xtr with dat = mat(%${TAIL_DOMAIN})|mat(1)|mat(provider)|mat(subject)`);
+      c.ok(!jaelPoint(id, id.pass, TAIL_DOMAIN).known, `${name}: jael does not know ${id.ship} beforehand`);
+      allow(id, TAIL_DOMAIN);
+      const small = pattern(24, salt);
+      const large = pattern(16000, salt + 1);
+      const back = pattern(4100, salt + 2);
+      const mark = ship.lines.length;
+      const relayMark = relay.lines.length;
+      const g = startGuest(`guest-${name}`, {
+        pkg: PKG,
+        store,
+        hosts: [host],
+        timeoutMs: 90000,
+        pleas: [{ host: "session", tag: "small", hex: hex(small) }, ...(full ? [{ host: "session", tag: "large", hex: hex(large) }] : [])],
+        reads: full ? [{ host: "session", path: PUBLIC_SMALL }, { host: "session", path: PUBLIC_LARGE }] : [],
+        expect: full ? { settlements: 2, accepted: 1, reads: 2 } : { settlements: 1 },
+      }, dir);
+      const open = await relay.waitLine((l) => l.event === "open", 15000, relayMark);
+      const t0 = Date.now();
+      await ship.waitLine((l) => (l.text ?? "").includes(deliveryLine(id.ship, full ? large : small)), 120000, mark);
+      rec.first_contact_ms = Date.now() - t0;
+      if (full) sendFromShip(`send-4100-${name}`, id.ship, back);
+      const ready = await g.waitLine((l) => l.event === "ready" || l.event === "timeout", 120000);
+      if (full) await ship.waitLine((l) => ACK_OK.test(l.text ?? ""), 60000, mark);
+      const fin = await finishGuest(g);
+      await relayDrained(relay);
+      const recs = fin.hosts.session.records;
+      c.ok(ready.event === "ready", `${name}: the guest met its expectations (${ready.event})`);
+      c.ok(countDeliveries(id.ship, small, mark) === 1, `${name}: the ship's Gall agent printed one delivery of the 24 B plea from ${id.ship}`);
+      const settled = recs.filter((r) => r.record.type === "settlement");
+      c.ok(settled.length === (full ? 2 : 1) && settled.every((r) => r.record.ok), `${name}: settlement ok records in the guest store`);
+      if (full) {
+        c.ok(countDeliveries(id.ship, large, mark) === 1, `${name}: one delivery of the 16,000 B plea`);
+        const acc = recs.filter((r) => r.record.type === "accepted");
+        c.ok(acc.length === 1 && acc[0].payload === hex(back), `${name}: the guest accepted the ship's exact 4,100 B message`);
+        c.ok(probeLines(mark).filter((t) => ACK_OK.test(t)).length === 1, `${name}: the ship's poke-ack is positive, once`);
+        const reads = fin.hosts.session.reads;
+        const viaWasm = (r) => r?.ok && hex(wasm.decodePublicBytes(Buffer.from(r.hex, "hex")));
+        c.ok(
+          viaWasm(reads.find((r) => String(r.id) === "1")) === hex(pattern(24, 5)) && viaWasm(reads.find((r) => String(r.id) === "2")) === hex(pattern(4115, 6)),
+          `${name}: both public reads decode (decodePublicBytes) to the exact bytes`,
+        );
+      }
+      c.ok(amesChannelKey(id), `${name}: the ship's Ames holds the channel key for the guest`);
+      const point = jaelPoint(id, id.pass, TAIL_DOMAIN);
+      c.ok(point.known && point.life === 1 && point.passIs, `${name}: jael holds ${id.ship} at life 1 with exactly this ${id.pass.length / 2} B pass`);
+      c.ok(point.domainIs, `${name}: jael files the guest under %${TAIL_DOMAIN}, not the ship's %${DOMAIN}`);
+      // The proof page is the guest's answer to the ship's peek: its first
+      // datagram that directly follows one from the ship and is a little
+      // larger than the proof (a name, a signature and headers on top).
+      const dgrams = sessionDgrams(relay, open.session);
+      const page = dgrams.findIndex(([d, n], i) => d === "ws>udp" && n > proof && n <= proof + 300 && dgrams[i - 1]?.[0] === "udp>ws");
+      rec.relay_session = open.session;
+      rec.proof_peek_dgram = dgrams[page - 1]?.[1] ?? null;
+      rec.proof_page_dgram = dgrams[page]?.[1] ?? null;
+      rec.largest_guest_dgram = Math.max(...dgrams.filter(([d]) => d === "ws>udp").map(([, n]) => n));
+      if (!full) rec.dgrams = dgrams;
+      c.ok(
+        page > 0 && rec.proof_page_dgram <= 1472,
+        `${name}: the ship peeked for the proof (${rec.proof_peek_dgram} B) and the guest's page, ${rec.proof_page_dgram} B for a ${proof} B proof, is one datagram`,
+      );
+      return rec;
+    };
+
+    // 1. The everyday shape: a short tail and 86 bytes of evidence.
+    const typical = tailedIdentity(tailedSeed(TYPICAL_TAIL), { ...TYPICAL_TAIL, xtr: evidence(86, 11) });
+    await firstContact("typical", typical, { full: false, salt: 31 });
+
+    // 2. The widest tail and a pass of exactly 704 bytes, with every flow.
+    const big = tailedIdentityOfSize(tailedSeed(WIDEST_TAIL), WIDEST_TAIL, 704, 12);
+    c.ok(big.pass.length / 2 === 704 && big.dat.length / 2 >= 150, `704: the pass is 704 B over a ${big.dat.length / 2} B dat`);
+    const bigRec = await firstContact("704", big, { full: true, salt: 41 });
+    c.ok(bigRec.proof_bytes <= ONE_FRAGMENT, `704: the proof is ${bigRec.proof_bytes} B, one fragment`);
+
+    // 3. The ceiling. The kernel takes a proof of one fragment only
+    //    (+al-take-proof: `?> =(1 (div (add tob.data 1.023) 1.024))`), and
+    //    libmesa builds none larger (admission::MAX_PROOF). Find the largest
+    //    pass whose proof to this ship is at most 1,024 B, meet the ship
+    //    with it, and show that one more byte has no peer.
+    const seed = tailedSeed(TYPICAL_TAIL);
+    const guestAtom = shipAtomOf(tailedIdentity(seed, { ...TYPICAL_TAIL, xtr: evidence(86, 0) }).ship);
+    let top = 704;
+    while (proofBytes(tailedIdentityOfSize(seed, TYPICAL_TAIL, top + 1, 13).pass, guestAtom, shipAtom) <= ONE_FRAGMENT) top++;
+    const ceiling = tailedIdentityOfSize(seed, TYPICAL_TAIL, top, 13);
+    const over = tailedIdentityOfSize(seed, TYPICAL_TAIL, top + 1, 13);
+    out.ceiling = {
+      largest_pass_bytes: top,
+      proof_bytes: proofBytes(ceiling.pass, guestAtom, shipAtom),
+      next_pass_proof_bytes: proofBytes(over.pass, guestAtom, shipAtom),
+      name_bits: { guest: Number(bitlen(guestAtom)), ship: Number(bitlen(shipAtom)) },
+    };
+    c.ok(out.ceiling.proof_bytes <= ONE_FRAGMENT && out.ceiling.next_pass_proof_bytes > ONE_FRAGMENT, `ceiling: a ${top} B pass makes a ${out.ceiling.proof_bytes} B proof; ${top + 1} B makes ${out.ceiling.next_pass_proof_bytes} B`);
+    await firstContact("ceiling", ceiling, { full: false, salt: 51 });
+    const peerFor = (id) => {
+      try {
+        new wasm.MesaPeer(JSON.stringify(guestConfig(TAIL_DOMAIN)), Buffer.from(id.ring, "hex"), undefined, crypto.randomBytes(16), 0).free();
+        return "constructed";
+      } catch (e) {
+        return String(e.message ?? e);
+      }
+    };
+    const closes = relay.events("close");
+    c.ok(
+      closes.length === 3 && closes.every((l) => l.reason === "client" && Object.values(l.drops).every((n) => n === 0)),
+      "the relay dropped nothing in the three sessions (no datagram over 1,472 B)",
+    );
+    const overResult = peerFor(over);
+    out.ceiling.over = overResult;
+    c.ok(peerFor(ceiling) === "constructed" && /proof/.test(overResult), `ceiling: libmesa builds a peer for ${top} B and refuses ${top + 1} B (${overResult})`);
+
+    // 4. Controls: the second domain's provider is what admits. A guest it
+    //    was not told about is not admitted, even when the ship's own
+    //    domain's provider was told to allow that exact pass.
+    const stranger = tailedIdentity(tailedSeed(TYPICAL_TAIL), { ...TYPICAL_TAIL, xtr: evidence(86, 14) });
+    {
+      const store = path.join(dir, "stranger-store");
+      await (await FileStore.open(store)).saveIdentity(stranger.envelope);
+      allow(stranger, DOMAIN);
+      const mark = ship.lines.length;
+      const relayMark = relay.lines.length;
+      const plea = pattern(24, 61);
+      const g = startGuest("guest-stranger", { pkg: PKG, store, hosts: [host], timeoutMs: 15000, pleas: [{ host: "session", tag: "small", hex: hex(plea) }], expect: { settlements: 1 } }, dir);
+      const open = await relay.waitLine((l) => l.event === "open", 15000, relayMark);
+      const end = await g.waitLine((l) => l.event === "ready" || l.event === "timeout", 30000);
+      const fin = await finishGuest(g);
+      await relayDrained(relay);
+      const dgrams = sessionDgrams(relay, open.session);
+      out.cases.stranger = { ship: stranger.ship, pass_bytes: stranger.pass.length / 2, guest_dgrams: dgrams.filter(([d]) => d === "ws>udp").length, ship_dgrams: dgrams.filter(([d]) => d === "udp>ws").length };
+      c.ok(dgrams.some(([d]) => d === "udp>ws"), "stranger: the ship answered the unknown guest (it asked for the proof)");
+      c.ok(end.event === "timeout" && fin.hosts.session.records.every((r) => r.record.type !== "settlement"), "stranger: a guest the second domain's provider does not list gets no settlement in 15 s");
+      c.ok(countDeliveries(stranger.ship, plea, mark) === 0, "stranger: the ship's Gall agent saw nothing from it");
+      c.ok(!jaelPoint(stranger, stranger.pass, TAIL_DOMAIN).known, "stranger: jael does not know it");
+    }
+  } catch (e) {
+    c.ok(false, `threw: ${e.stack ?? e}`);
+  } finally {
+    if (relay) await relay.kill("SIGTERM");
+    for (const p of [...live]) if (p !== ship && p.name.startsWith("guest")) await p.kill("SIGKILL");
+  }
+  fs.writeFileSync(path.join(dir, "ship-probe-lines.txt"), `${probeLines(shipMark0).join("\n")}\n`);
+  fs.writeFileSync(path.join(dir, "ship-lines.txt"), `${ship.text(shipMark0).join("\n")}\n`);
+  if (relay) fs.writeFileSync(path.join(dir, "relay-close.jsonl"), relay.events("close").map((l) => JSON.stringify(l)).join("\n") + "\n");
+  out.checks = c.list;
+  fs.writeFileSync(path.join(dir, "summary.json"), `${JSON.stringify(out, null, 2)}\n`);
+  say({ mode: "tail", ok: c.failed.length === 0, failed: c.failed, ceiling: out.ceiling, dir });
+  return c.failed.length === 0;
+}
+
+// ---- restart with the same ring re-wrapped around new evidence -----------------------
+
+async function runRewrap() {
+  const c = new Checks("rewrap");
+  await ensureShip();
+  const run = `${Date.now()}`;
+  const dir = path.join(EVID, "rewrap", run);
+  fs.mkdirSync(dir, { recursive: true });
+  const { FileStore } = await import("./fs-store.mjs");
+  const shipMark0 = ship.lines.length;
+  const out = { run, ship: SHIP.ship, host_domain: DOMAIN, guest_domain: TAIL_DOMAIN };
+  let relay = null;
+  try {
+    await ensureTailProvider();
+    relay = await startRelay(`relay-rewrap-${run}`, PORT.relayN, PORT.laneN);
+    // One seed and one dat, two wrappings: 86 bytes of evidence, then 457
+    // (comet.cheap's largest: a voucher plus a graduation block).
+    const seed = tailedSeed(TYPICAL_TAIL);
+    const first = tailedIdentity(seed, { ...TYPICAL_TAIL, xtr: evidence(86, 21) });
+    const second = tailedIdentity(seed, { ...TYPICAL_TAIL, xtr: evidence(457, 22) });
+    const who = first.ship;
+    out.guest = who;
+    out.first = { ...publicId(first), pass_sha256: sha256(Buffer.from(first.pass, "hex")) };
+    out.second = { ...publicId(second), pass_sha256: sha256(Buffer.from(second.pass, "hex")) };
+    c.ok(second.ship === who && second.key === first.key && second.dat === first.dat, `both rings name ${who}: same seed, same dat`);
+    c.ok(second.pass !== first.pass && second.ring !== first.ring, `the passes differ: ${first.pass.length / 2} B and ${second.pass.length / 2} B`);
+    const store = path.join(dir, "store");
+    await (await FileStore.open(store)).saveIdentity(first.envelope);
+    // The ship's provider is told about the first pass only.
+    allow(first, TAIL_DOMAIN);
+    const host = { name: "session", relayUrl: `ws://127.0.0.1:${PORT.relayN}/mesa`, to: SHIP_TO, config: guestConfig(TAIL_DOMAIN) };
+    const plan = (extra) => ({ pkg: PKG, store, hosts: [host], timeoutMs: 90000, ...extra });
+    const [p1, p2, p3] = [pattern(24, 71), pattern(500, 72), pattern(16000, 73)];
+    const [m1, m2] = [pattern(300, 74), pattern(4100, 75)];
+
+    // Before: first contact and one message each way under the first ring.
+    const mark1 = ship.lines.length;
+    const g1 = startGuest("guest-1-first-ring", plan({ pleas: [{ host: "session", tag: "p1", hex: hex(p1) }], expect: { settlements: 1, accepted: 1 } }), dir);
+    await ship.waitLine((l) => (l.text ?? "").includes(deliveryLine(who, p1)), 120000, mark1);
+    sendFromShip("send-m1", who, m1);
+    const ready1 = await g1.waitLine((l) => l.event === "ready" || l.event === "timeout", 120000);
+    await ship.waitLine((l) => ACK_OK.test(l.text ?? ""), 60000, mark1);
+    const durable1 = g1.events("plea-durable").map((l) => l.id);
+    const fin1 = await finishGuest(g1);
+    await relayDrained(relay);
+    c.ok(ready1.event === "ready" && countDeliveries(who, p1, mark1) === 1, "before: first contact under the first ring; the ship delivered the 24 B plea once");
+    c.ok(durable1.join() === "4/f/1", `before: the plea is ${durable1.join()}`);
+    c.ok(fin1.hosts.session.records.filter((r) => r.record.type === "accepted" && r.payload === hex(m1)).length === 1, "before: the guest accepted the ship's 300 B message");
+    const before = jaelPoint(first, first.pass, TAIL_DOMAIN);
+    c.ok(before.known && before.life === 1 && before.passIs, "before: jael holds the guest at life 1 with the first pass");
+    out.revision_before = fin1.hosts.session.status.host.revision;
+
+    // The page goes away. It comes back with the second ring over the same
+    // store. The ship is told nothing: no allow, no poke, no restart.
+    const mark2 = ship.lines.length;
+    const relayMark2 = relay.lines.length;
+    const g2 = startGuest("guest-2-second-ring", plan({
+      rewrap: { ring: second.ring },
+      pleas: [{ host: "session", tag: "p2", hex: hex(p2) }, { host: "session", tag: "p3", hex: hex(p3) }],
+      reads: [{ host: "session", path: PUBLIC_SMALL }],
+      expect: { settlements: 3, accepted: 2, reads: 1 },
+    }), dir);
+    const wrapped = await g2.waitLine((l) => l.event === "rewrapped" || l.event === "error" || l.event === "started", 15000);
+    c.ok(wrapped.event === "rewrapped" && wrapped.pass_sha256 === out.second.pass_sha256, `after: the guest runs on the second ring (pass ${wrapped.pass_bytes} B)`);
+    await ship.waitLine((l) => (l.text ?? "").includes(deliveryLine(who, p3)), 120000, mark2);
+    sendFromShip("send-m2", who, m2);
+    const ready2 = await g2.waitLine((l) => l.event === "ready" || l.event === "timeout", 120000);
+    await ship.waitLine((l) => ACK_OK.test(l.text ?? ""), 60000, mark2);
+    await sleep(2000);
+    const durable2 = g2.events("plea-durable").map((l) => l.id);
+    const fin2 = await finishGuest(g2);
+    await relayDrained(relay);
+    const recs = fin2.hosts.session.records;
+    c.ok(ready2.event === "ready", `after: 3 settlements, 2 accepted and the read (${ready2.event})`);
+    c.ok(durable2.join() === "4/f/2,4/f/3", `after: the pleas continue the stored flow as ${durable2.join()}, not 4/f/1`);
+    c.ok(countDeliveries(who, p2, mark2) === 1 && countDeliveries(who, p3, mark2) === 1, "after: the ship delivered the 500 B and 16,000 B pleas once each, from the same @p");
+    c.ok(countDeliveries(who, p1, mark2) === 0, "after: the first plea was not delivered again");
+    const settled = recs.filter((r) => r.record.type === "settlement");
+    c.ok(settled.length === 3 && settled.every((r) => r.record.ok), "after: three settlement ok records across the restart");
+    const acc = recs.filter((r) => r.record.type === "accepted");
+    c.ok(acc.length === 2 && acc[0].payload === hex(m1) && acc[1].payload === hex(m2), "after: the ship's 4,100 B message arrived on the backward flow, after the first one");
+    c.ok(probeLines(mark2).filter((t) => ACK_OK.test(t)).length === 1, "after: the ship's poke-ack for it is positive, once");
+    const read = fin2.hosts.session.reads[0];
+    c.ok(read?.ok && hex(wasm.decodePublicBytes(Buffer.from(read.hex, "hex"))) === hex(pattern(24, 5)), "after: a public read through the session returns the exact bytes");
+    c.ok(relay.events("open", relayMark2).length === 1, "after: one relay session");
+    // What the ship did about the new evidence: nothing.
+    const asked = pkiLines(mark2);
+    c.ok(asked.length === 0, `after: the ship asked no provider anything (${asked.length} provider lines)`);
+    const after = jaelPoint(first, first.pass, TAIL_DOMAIN);
+    c.ok(after.known && after.life === 1 && after.passIs, "after: jael still holds the first pass");
+    c.ok(!jaelPoint(second, second.pass, TAIL_DOMAIN).passIs, "after: the second pass has not reached jael");
+    c.ok(amesChannelKey(second), "after: the Ames channel key is unchanged");
+    out.revision_after = fin2.hosts.session.status.host.revision;
+    c.ok(
+      out.revision_before > 0 && fin2.hosts.session.status.host.restoredRevision === out.revision_before && out.revision_after > out.revision_before,
+      `after: the second ring restored the checkpoint the first ring wrote (revision ${out.revision_before}, now ${out.revision_after})`,
+    );
+    out.dgrams_after = sessionDgrams(relay, relay.events("open", relayMark2)[0]?.session).slice(0, 16);
+
+    // When the ship does ask again, it is given the second pass. The
+    // provider withdraws its vouch (%snob-notice: jael keeps the point, Ames
+    // soft-blocks the peer until a fresh attestation is verified). The guest
+    // is offline for that. It comes back, still on the second ring.
+    allow(second, TAIL_DOMAIN);
+    pokeOur("snob", TAIL_DOMAIN, `[%snob ${who}]`);
+    await sleep(1000);
+    const mark3 = ship.lines.length;
+    const relayMark3 = relay.lines.length;
+    const p4 = pattern(700, 76);
+    const g3 = startGuest("guest-3-asked-again", plan({ rewrap: { ring: second.ring }, pleas: [{ host: "session", tag: "p4", hex: hex(p4) }], expect: { settlements: 4 } }), dir);
+    const ready3 = await g3.waitLine((l) => l.event === "ready" || l.event === "timeout", 120000);
+    const durable3 = g3.events("plea-durable").map((l) => l.id);
+    const fin3 = await finishGuest(g3);
+    await relayDrained(relay);
+    out.dgrams_asked_again = sessionDgrams(relay, relay.events("open", relayMark3)[0]?.session).slice(0, 16);
+    out.provider_lines_asked_again = pkiLines(mark3).length;
+    c.ok(ready3.event === "ready" && durable3.join() === "4/f/4", `asked again: the plea settles as ${durable3.join()} (${ready3.event})`);
+    c.ok(countDeliveries(who, p4, mark3) === 1, "asked again: the ship delivered the 700 B plea once");
+    c.ok(pkiLines(mark3).length > 0, "asked again: this time the ship asked the provider");
+    const again = jaelPoint(second, second.pass, TAIL_DOMAIN);
+    c.ok(again.known && again.life === 1 && again.passIs, "asked again: jael now holds the second pass, at the same life");
+    c.ok(fin3.hosts.session.records.filter((r) => r.record.type === "settlement").length === 4, "asked again: four settlements in all, none repeated");
+  } catch (e) {
+    c.ok(false, `threw: ${e.stack ?? e}`);
+  } finally {
+    if (relay) await relay.kill("SIGTERM");
+    for (const p of [...live]) if (p !== ship && p.name.startsWith("guest")) await p.kill("SIGKILL");
+  }
+  fs.writeFileSync(path.join(dir, "ship-probe-lines.txt"), `${probeLines(shipMark0).join("\n")}\n`);
+  fs.writeFileSync(path.join(dir, "ship-lines.txt"), `${ship.text(shipMark0).join("\n")}\n`);
+  if (relay) fs.writeFileSync(path.join(dir, "relay-close.jsonl"), relay.events("close").map((l) => JSON.stringify(l)).join("\n") + "\n");
+  out.checks = c.list;
+  fs.writeFileSync(path.join(dir, "summary.json"), `${JSON.stringify(out, null, 2)}\n`);
+  say({ mode: "rewrap", ok: c.failed.length === 0, failed: c.failed, dir });
   return c.failed.length === 0;
 }
 
@@ -995,7 +1547,6 @@ async function runBrowser() {
 
 // ---- main ----------------------------------------------------------------------------
 
-const mode = process.argv[2] ?? "all";
 let ok = true;
 try {
   if (mode === "boot" || (mode === "all" && !fs.existsSync(PIER))) await boot();
@@ -1005,10 +1556,8 @@ try {
   }
   if (mode === "node" || mode === "all") ok = (await runNode()) && ok;
   if (mode === "browser" || mode === "all") ok = (await runBrowser()) && ok;
-  if (!["boot", "configure", "node", "browser", "all"].includes(mode)) {
-    console.error("usage: urbit-live.mjs boot|configure|node|browser|all");
-    ok = false;
-  }
+  if (mode === "tail" || mode === "all") ok = (await runTail()) && ok;
+  if (mode === "rewrap" || mode === "all") ok = (await runRewrap()) && ok;
 } catch (e) {
   say({ event: "error", text: String(e.stack ?? e) });
   ok = false;

@@ -15,6 +15,10 @@
 #                          default $TMPDIR/libmesa-browser-e2e)
 #   MESA_E2E_NODE_MODULES  node_modules holding playwright (default $SCRATCH/node/node_modules)
 #   MESA_E2E_SKIP_BUILD=1  reuse existing binaries and package
+#   MESA_E2E_TARGET        cargo target directory for the native builds
+#                          (default $SCRATCH/target-web)
+#   MESA_E2E_WASM_TARGET   cargo target directory for the wasm build
+#                          (default $SCRATCH/target-wasm)
 #   NODE                   node >= 22 (default: node on PATH)
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,7 +26,9 @@ MODE=${1:-all}
 shift || true
 export MESA_E2E_SCRATCH=${MESA_E2E_SCRATCH:-${TMPDIR:-/tmp}/libmesa-browser-e2e}
 SCRATCH=$MESA_E2E_SCRATCH
-export MESA_E2E_BIN=$SCRATCH/target-web/release
+TARGET=${MESA_E2E_TARGET:-$SCRATCH/target-web}
+WASM_TARGET=${MESA_E2E_WASM_TARGET:-$SCRATCH/target-wasm}
+export MESA_E2E_BIN=$TARGET/release
 export MESA_E2E_PKG=$SCRATCH/pkg
 export MESA_E2E_NODE_MODULES=${MESA_E2E_NODE_MODULES:-$SCRATCH/node/node_modules}
 NODE=${NODE:-$(command -v node)}
@@ -59,10 +65,10 @@ done
 
 if [ "${MESA_E2E_SKIP_BUILD:-0}" != 1 ]; then
   echo "== build: mesa-peer, mesa-ws-relay (release)"
-  (cd "$REPO" && CARGO_TARGET_DIR=$SCRATCH/target-web run cargo build --release --quiet \
+  (cd "$REPO" && CARGO_TARGET_DIR=$TARGET run cargo build --release --quiet \
     -p mesa-urbit --bin mesa-peer -p mesa-ws-relay --bin mesa-ws-relay)
   echo "== build: wasm package"
-  CARGO_TARGET_DIR=$SCRATCH/target-wasm MESA_WEB_PKG=$MESA_E2E_PKG run bash "$REPO/web/build.sh"
+  CARGO_TARGET_DIR=$WASM_TARGET MESA_WEB_PKG=$MESA_E2E_PKG run bash "$REPO/web/build.sh"
 fi
 for f in "$MESA_E2E_BIN/mesa-peer" "$MESA_E2E_BIN/mesa-ws-relay" "$MESA_E2E_PKG/mesa_wasm_bg.wasm"; do
   [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }
@@ -74,7 +80,7 @@ if [ "$MODE" != browser ]; then
   run "$NODE" "$REPO/tools/browser-e2e/host-unit.mjs" | grep -E "^FAIL|^host-unit" || status=1
   # Gate A test 14: the wasm build must emit exactly the native pacts.
   echo "== native determinism digest"
-  native=$(cd "$REPO" && CARGO_TARGET_DIR=$SCRATCH/target-web cargo run --release --quiet \
+  native=$(cd "$REPO" && CARGO_TARGET_DIR=$TARGET cargo run --release --quiet \
     -p mesa-wasm --example script | tail -1)
   case $native in
     "digest "?*) native=${native#digest }; echo "native $native" ;;

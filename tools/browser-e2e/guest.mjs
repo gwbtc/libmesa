@@ -5,7 +5,14 @@
 //
 // PLAN: {pkg, store, hosts: [{name, relayUrl, to, config}],
 //        pleas: [{host, tag, hex}], reads: [{host, path}],
-//        expect: {settlements, accepted, reads}, timeoutMs}
+//        expect: {settlements, accepted, reads}, timeoutMs,
+//        rewrap: {ring}}
+//
+// `rewrap.ring` (hex) replaces the stored ring for this run only: the same
+// seed and dat wrapped around other evidence, so the same @p and the same
+// stored worlds. The stored envelope is add-only and is not changed. A ring
+// that names another ship is refused. Prints "rewrapped" with the SHA-256 of
+// the pass now in use.
 //
 // Prints JSON lines on stdout: "started", then "ready" (expectations met) or
 // "timeout", then keeps serving until stdin says "exit" (or closes), then
@@ -14,6 +21,7 @@
 //
 // MESA_E2E_CRASH=enqueue:after_persist | accept:after_persist makes the
 // process SIGKILL itself after that commit is durable and before confirm.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
@@ -34,8 +42,25 @@ if (!opened) {
   out({ event: "error", text: "no identity in store" });
   process.exit(2);
 }
-const identity = { ship: opened.identity.ship, ring: opened.identity.ring };
+let identity = { ship: opened.identity.ship, ring: opened.identity.ring };
 opened.identity.free();
+if (plan.rewrap) {
+  let again;
+  try {
+    again = wasm.identityFromRing(fromHex(plan.rewrap.ring), opened.envelope.domain);
+  } catch (e) {
+    out({ event: "error", text: `rewrap: ${e.message}` });
+    process.exit(2);
+  }
+  if (again.ship !== identity.ship) {
+    out({ event: "error", text: `rewrap: the ring names ${again.ship}, the store holds ${identity.ship}` });
+    process.exit(2);
+  }
+  const pass = again.pass;
+  identity = { ship: again.ship, ring: again.ring };
+  again.free();
+  out({ event: "rewrapped", ship: identity.ship, pass_bytes: pass.length, pass_sha256: crypto.createHash("sha256").update(pass).digest("hex") });
+}
 
 const crash = process.env.MESA_E2E_CRASH ?? "";
 const [crashChange, crashPoint] = crash.split(":");

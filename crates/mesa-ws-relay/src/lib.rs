@@ -18,11 +18,14 @@ mod pool;
 mod server;
 
 pub use bucket::TokenBucket;
-pub use config::{client_addr, Allow, Config, PortRange, USAGE};
+pub use config::{
+    allows, client_addr, default_target, parse_allow_file, Allow, Config, PortRange,
+    MAX_ALLOW_FILE_BYTES, MAX_ALLOW_FILE_ENTRIES, USAGE,
+};
 pub use gate::{shape_ok, size_ok, Drop, MAX_PACT, MIN_PACT};
 pub use log::Log;
 pub use pool::PortPool;
-pub use server::{run, Relay};
+pub use server::{run, Relay, Reload};
 
 /// The only WebSocket subprotocol the relay speaks.
 pub const SUBPROTOCOL: &str = "mesa-pact.v1";

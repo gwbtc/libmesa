@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use mesa_wire::mesa_v1::{self, Body, Checksum, Fragment, Limits, Name, Packet};
-use mesa_ws_relay::{Config, Log, Relay};
+use mesa_ws_relay::{Config, Log, Relay, Reload};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpSocket, TcpStream};
@@ -28,6 +28,7 @@ type Ws = WebSocketStream<TcpStream>;
 
 struct Harness {
     addr: SocketAddr,
+    reload: Reload,
     lines: Arc<Mutex<Vec<String>>>,
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -40,12 +41,14 @@ async fn relay(args: &[&str]) -> Harness {
     let log = Log::new(move |l: &str| sink.lock().unwrap().push(l.to_owned()));
     let relay = Relay::bind(config, log).await.expect("bind relay");
     let addr = relay.local_addr().unwrap();
+    let reload = relay.reload_handle();
     let (stop, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(relay.serve(async {
         let _ = rx.await;
     }));
     Harness {
         addr,
+        reload,
         lines,
         stop: Some(stop),
         task,
@@ -1207,4 +1210,271 @@ async fn pending_per_ip_cap() {
     let _echo = Echo::start(39197);
     let (_ws, _) = connect(h.addr, addr(39197)).await;
     h.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// --allow-file and reload (doc/26 §6.1)
+
+/// An allow file under the system temporary directory, removed on drop.
+/// `write` replaces it atomically, as a deployment script should.
+struct AllowFile(std::path::PathBuf);
+
+impl AllowFile {
+    fn new(name: &str, text: &str) -> Self {
+        let f = Self(std::env::temp_dir().join(format!(
+            "mesa-ws-relay-test-{}-{name}.allow",
+            std::process::id()
+        )));
+        f.write(text);
+        f
+    }
+
+    fn write(&self, text: &str) {
+        let tmp = self.0.with_extension("pending");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, &self.0).unwrap();
+    }
+
+    fn arg(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for AllowFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn round_trip(ws: &mut Ws, len: usize, seed: u8) {
+    let p = pact(len, seed);
+    ws.send(Message::binary(p.clone())).await.unwrap();
+    assert_eq!(recv_binary(ws, 2000).await, Some(p));
+}
+
+async fn status_to(addr: SocketAddr, to: SocketAddrV4) -> u16 {
+    status_of(try_connect(addr, &format!("/mesa?to={to}"), &proto()).await)
+}
+
+#[tokio::test]
+async fn allow_file_reload_keeps_listed_sessions_and_closes_delisted_ones() {
+    let a = Echo::start(39103);
+    let b = Echo::start(39104);
+    let file = AllowFile::new("reload", &format!("# hosts\n{}\n", a.addr));
+    let h = relay(&["--listen", "127.0.0.1:39102", "--allow-file", file.arg()]).await;
+    let start = h.wait_event("allow", |v| v["source"] == "start", 5).await;
+    assert_eq!((&start["ok"], &start["entries"]), (&true.into(), &1.into()));
+
+    // Before any reload: A is listed, B is not.
+    let (mut ws_a, local_a) = connect(h.addr, a.addr).await;
+    let session_a = h.open_for(local_a).await["session"].as_u64().unwrap();
+    round_trip(&mut ws_a, 60, 1).await;
+    assert_eq!(status_to(h.addr, b.addr).await, 403);
+
+    // Changing the file alone changes nothing.
+    file.write(&format!("{}\n{}\n", a.addr, b.addr));
+    assert_eq!(status_to(h.addr, b.addr).await, 403);
+
+    // Reload: B is admitted; the session to A is the same session, still open.
+    assert_eq!(h.reload.reload(), Ok(2));
+    let (mut ws_b, local_b) = connect(h.addr, b.addr).await;
+    let session_b = h.open_for(local_b).await["session"].as_u64().unwrap();
+    round_trip(&mut ws_b, 80, 2).await;
+    round_trip(&mut ws_a, 60, 3).await;
+    assert!(
+        h.events("close").is_empty(),
+        "a reload closed a listed session: {:#?}",
+        h.events("close")
+    );
+
+    // A file that does not parse, and a missing file, leave the list in force.
+    file.write("not an address\n");
+    let e = h.reload.reload().unwrap_err();
+    assert!(e.contains("line 1"), "{e}");
+    std::fs::remove_file(&file.0).unwrap();
+    assert!(h.reload.reload().is_err());
+    let failed: Vec<_> = h
+        .events("allow")
+        .into_iter()
+        .filter(|v| v["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 2, "{failed:#?}");
+    assert!(failed[0]["reason"].as_str().unwrap().contains("line 1"));
+    round_trip(&mut ws_a, 60, 4).await;
+    round_trip(&mut ws_b, 80, 5).await;
+    let (mut ws_b2, _) = connect(h.addr, b.addr).await;
+    round_trip(&mut ws_b2, 80, 6).await;
+    ws_b2.close(None).await.unwrap();
+    assert!(h
+        .events("close")
+        .iter()
+        .all(|c| c["session"] != session_a && c["session"] != session_b));
+
+    // Delist A: its session is closed with 1008 and reason `allow`; B's
+    // session is untouched, and A is refused from now on.
+    file.write(&format!("{}\n", b.addr));
+    assert_eq!(h.reload.reload(), Ok(1));
+    assert_eq!(recv_close(&mut ws_a, 5).await, Some(CloseCode::Policy));
+    let close = h.close_of(session_a).await;
+    assert_eq!(close["reason"], "allow");
+    assert_eq!(close["udp_out"], 3);
+    round_trip(&mut ws_b, 80, 7).await;
+    assert_eq!(status_to(h.addr, a.addr).await, 403);
+    // With one entry left, B is the default target again.
+    let (mut ws_default, _) = try_connect(h.addr, "/mesa", &proto()).await.unwrap();
+    round_trip(&mut ws_default, 80, 8).await;
+    assert!(h.events("close").iter().all(|c| c["session"] != session_b));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_without_an_allow_file_changes_nothing() {
+    let a = Echo::start(39113);
+    let h = relay(&["--listen", "127.0.0.1:39112", "--allow", "127.0.0.1:39113"]).await;
+    assert!(
+        h.events("allow").is_empty(),
+        "no allow file, no allow event"
+    );
+    let (mut ws, _) = connect(h.addr, a.addr).await;
+    round_trip(&mut ws, 60, 1).await;
+    assert_eq!(h.reload.reload(), Ok(1));
+    round_trip(&mut ws, 60, 2).await;
+    assert!(h.events("close").is_empty());
+    h.shutdown().await;
+}
+
+/// A `mesa-ws-relay` process whose stdout lines are collected by a thread.
+/// Killed on drop.
+#[cfg(unix)]
+struct RelayProcess {
+    child: std::process::Child,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(unix)]
+impl RelayProcess {
+    fn spawn(args: &[&str]) -> Self {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mesa-ws-relay"))
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mesa-ws-relay");
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                match line {
+                    Ok(l) => sink.lock().unwrap().push(l),
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn events(&self) -> Vec<Value> {
+        self.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| serde_json::from_str::<Value>(l).expect("every log line is JSON"))
+            .collect()
+    }
+
+    async fn wait_event(&self, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(v) = self.events().into_iter().find(&pred) {
+                return v;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no matching event within 10 s; log: {:#?}",
+                self.lines.lock().unwrap()
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn signal(&self, name: &str) {
+        let status = std::process::Command::new("kill")
+            .args([format!("-{name}"), self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -{name} {}", self.child.id());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RelayProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The real binary and a real SIGHUP: the file is re-read, the open session
+/// survives, the new target is admitted, and the process is still running.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_rereads_the_allow_file() {
+    let a = Echo::start(39108);
+    let b = Echo::start(39109);
+    let file = AllowFile::new("sighup", &format!("{}\n", a.addr));
+    let addr: SocketAddr = "127.0.0.1:39107".parse().unwrap();
+    let mut relay =
+        RelayProcess::spawn(&["--listen", "127.0.0.1:39107", "--allow-file", file.arg()]);
+    relay.wait_event(|v| v["event"] == "listen").await;
+
+    let (mut ws_a, _) = connect(addr, a.addr).await;
+    round_trip(&mut ws_a, 60, 1).await;
+    assert_eq!(status_to(addr, b.addr).await, 403);
+
+    file.write(&format!("{}\n{}\n", a.addr, b.addr));
+    relay.signal("HUP");
+    let ev = relay
+        .wait_event(|v| v["event"] == "allow" && v["source"] == "reload")
+        .await;
+    assert_eq!((&ev["ok"], &ev["entries"]), (&true.into(), &2.into()));
+    let (mut ws_b, _) = connect(addr, b.addr).await;
+    round_trip(&mut ws_b, 80, 2).await;
+    round_trip(&mut ws_a, 60, 3).await;
+
+    // A broken file: one failed `allow` event, the list stays, nothing dies.
+    file.write("999.0.0.1:1\n");
+    relay.signal("HUP");
+    let ev = relay
+        .wait_event(|v| v["event"] == "allow" && v["ok"] == false)
+        .await;
+    assert!(ev["reason"].as_str().unwrap().contains("line 1"), "{ev}");
+    round_trip(&mut ws_a, 60, 4).await;
+    let (mut ws_b2, _) = connect(addr, b.addr).await;
+    round_trip(&mut ws_b2, 80, 5).await;
+    assert!(
+        relay.child.try_wait().unwrap().is_none(),
+        "the relay exited on SIGHUP"
+    );
+    let closes: Vec<_> = relay
+        .events()
+        .into_iter()
+        .filter(|v| v["event"] == "close")
+        .collect();
+    assert!(closes.is_empty(), "a SIGHUP closed a session: {closes:#?}");
+
+    // SIGTERM still shuts it down cleanly.
+    relay.signal("TERM");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exit = loop {
+        if let Some(status) = relay.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the relay did not exit on SIGTERM"
+        );
+        sleep(Duration::from_millis(20)).await;
+    };
+    assert!(exit.success(), "{exit:?}");
 }

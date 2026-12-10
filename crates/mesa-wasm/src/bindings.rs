@@ -1,6 +1,6 @@
 //! `wasm-bindgen` wrappers only; no logic (doc/26 §5.2). JavaScript sees
-//! `generateIdentity`, `identityFromRing`, `Identity`, `MesaPeer`, `Effect`
-//! and `runScript`.
+//! `generateIdentity`, `identityFromRing`, `decodePublicBytes`, `Identity`,
+//! `MesaPeer`, `Effect` and `runScript`.
 use crate::{config::PeerConfig, effect, identity, peer::Peer, Error};
 use wasm_bindgen::prelude::*;
 
@@ -92,6 +92,15 @@ pub fn identity_from_ring(ring: &[u8], domain: &str) -> Result<JsIdentity, JsErr
     Ok(JsIdentity {
         inner: identity::from_ring(ring, domain).map_err(js)?,
     })
+}
+
+/// The bytes inside a public page published as `noun+[%octs width dat]`: a
+/// public read of an Urbit `%grow` returns `jam([%noun %octs width dat])`.
+/// Throws on any other page. Raw `mesa-peer` publications need no decoding.
+#[wasm_bindgen(js_name = decodePublicBytes)]
+pub fn decode_public_bytes(page: &[u8]) -> Result<Vec<u8>, JsError> {
+    install_panic_hook();
+    crate::decode_public_bytes(page).map_err(js)
 }
 
 /// The fixed determinism exchange (doc/26 §9 test 14), one line per pact.

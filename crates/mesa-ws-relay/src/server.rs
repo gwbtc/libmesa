@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{error::ProtocolError, Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
+use crate::config::{allows, default_target, Allow};
 use crate::gate::{self, MAX_PACT};
 use crate::log::json_str;
 use crate::{client_addr, Config, Log, PortPool, TokenBucket, PATH, SUBPROTOCOL};
@@ -48,6 +49,45 @@ struct Inner {
     state: Mutex<State>,
     global: Mutex<TokenBucket>,
     pending: Arc<Semaphore>,
+    /// The allowlist in force: `--allow` plus the last good read of
+    /// `--allow-file`. Swapped whole by [`Reload::reload`].
+    allow: Mutex<Vec<Allow>>,
+    /// Bumped after every swap, so each session re-checks its own target.
+    allow_rev: watch::Sender<u64>,
+}
+
+/// Re-reads `--allow-file` for a running relay (doc/26 §6.1). Cheap to clone.
+/// `mesa-ws-relay` calls it on SIGHUP.
+#[derive(Clone)]
+pub struct Reload(Arc<Inner>);
+
+impl Reload {
+    /// Read `--allow-file` again and put the result in force, with the
+    /// `--allow` entries. New sessions are judged by the new list at once.
+    /// Open sessions whose target is still listed are not touched; a session
+    /// whose target is no longer listed is closed (reason `allow`), because
+    /// the allowlist is the security boundary. If the file cannot be read,
+    /// parsed or accepted, the list in force stays as it was.
+    ///
+    /// Returns the number of entries now in force. Logs one `allow` event.
+    pub fn reload(&self) -> Result<usize, String> {
+        match self.0.config.load_allow() {
+            Ok(list) => {
+                let n = list.len();
+                *self.0.allow.lock().unwrap() = list;
+                self.0.allow_rev.send_modify(|rev| *rev += 1);
+                self.0.log_allow("reload", n);
+                Ok(n)
+            }
+            Err(e) => {
+                self.0.log.line(&format!(
+                    "{{\"event\":\"allow\",\"source\":\"reload\",\"ok\":false,\"reason\":{}}}",
+                    json_str(&e)
+                ));
+                Err(e)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -66,6 +106,9 @@ impl Relay {
     pub async fn bind(config: Config, log: Log) -> io::Result<Self> {
         config
             .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let allow = config
+            .load_allow()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
@@ -86,14 +129,24 @@ impl Relay {
                 pool,
                 ..State::default()
             }),
+            allow_rev: watch::channel(0).0,
             start: Instant::now(),
             log,
             config,
+            allow: Mutex::new(allow),
         };
+        if inner.config.allow_file.is_some() {
+            inner.log_allow("start", inner.allow.lock().unwrap().len());
+        }
         Ok(Self {
             listener,
             inner: Arc::new(inner),
         })
+    }
+
+    /// A handle that re-reads `--allow-file` while the relay serves.
+    pub fn reload_handle(&self) -> Reload {
+        Reload(self.inner.clone())
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -140,6 +193,16 @@ impl Relay {
 impl Inner {
     fn now_ms(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
+    }
+
+    fn log_allow(&self, source: &str, entries: usize) {
+        self.log.line(&format!(
+            "{{\"event\":\"allow\",\"source\":\"{source}\",\"ok\":true,\"entries\":{entries}}}"
+        ));
+    }
+
+    fn allows(&self, target: SocketAddrV4) -> bool {
+        allows(&self.allow.lock().unwrap(), target)
     }
 
     fn refuse(&self, client: &str, status: u16, reason: &str) {
@@ -213,12 +276,16 @@ impl Inner {
         if !offered {
             return refuse(StatusCode::BAD_REQUEST, "subprotocol");
         }
-        let target = match query_target(request.uri().query()) {
-            Ok(Some(t)) => Some(t),
-            Ok(None) => config.default_target(),
-            Err(()) => None,
+        let target = {
+            let allow = self.allow.lock().unwrap();
+            match query_target(request.uri().query()) {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => default_target(&allow),
+                Err(()) => None,
+            }
+            .filter(|t| allows(&allow, *t))
         };
-        let Some(target) = target.filter(|t| config.allows(*t)) else {
+        let Some(target) = target else {
             return refuse(StatusCode::FORBIDDEN, "allow");
         };
         if !config.allow_origin.is_empty() {
@@ -488,6 +555,8 @@ enum CloseReason {
     Oversize,
     Error,
     Shutdown,
+    /// A reload took the session's target off the allowlist.
+    Allow,
 }
 
 impl CloseReason {
@@ -500,6 +569,7 @@ impl CloseReason {
             Self::Oversize => "oversize",
             Self::Error => "error",
             Self::Shutdown => "shutdown",
+            Self::Allow => "allow",
         }
     }
 
@@ -510,6 +580,7 @@ impl CloseReason {
             Self::Text => CloseCode::Unsupported,
             Self::Oversize => CloseCode::Size,
             Self::Error => CloseCode::Error,
+            Self::Allow => CloseCode::Policy,
         };
         Some(CloseFrame {
             code,
@@ -661,7 +732,17 @@ async fn session(
         adm.lane,
         adm.target
     ));
-    let Admitted { id, udp, slot, .. } = adm;
+    let Admitted {
+        id,
+        udp,
+        slot,
+        target,
+        ..
+    } = adm;
+    // Marked changed, so the first pass of the loop re-checks the target: a
+    // reload may have landed between the upgrade check and this line.
+    let mut allow_rev = inner.allow_rev.subscribe();
+    allow_rev.mark_changed();
     let (mut sink, mut stream) = ws.split();
     let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(config.queue);
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<Message>(4);
@@ -726,6 +807,12 @@ async fn session(
     let reason = loop {
         tokio::select! {
             _ = stop.changed() => break CloseReason::Shutdown,
+            // The sender lives in `inner`, which this task holds.
+            Ok(()) = allow_rev.changed() => {
+                if !inner.allows(target) {
+                    break CloseReason::Allow;
+                }
+            },
             msg = stream.next() => match msg {
                 None => break CloseReason::Client,
                 Some(Ok(Message::Binary(b))) => {

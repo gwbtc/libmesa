@@ -281,6 +281,61 @@ with Urbit `mat` framing. That framing is what the pinned gw/final kernel
     with the doc/22 public proof read (`Contact::solicit` +
     `ProofProfile::screen_proof`) is a follow-up. It proves only the name/key
     binding, not domain authority.
+11. **Tails, evidence and minting by ring assembly.** Items 1 to 3 describe
+    what `generateIdentity` mints: `dat` is the domain alone and `xtr` is
+    empty. A domain whose `dat` carries more, or whose pass carries evidence,
+    needs no change here. Its minter assembles the ring itself and hands it
+    to `identityFromRing`, or straight to `MesaHost` as `{ship, ring}`:
+
+    - `dat = mat(%domain) | mat(item) | ...`, laid end to end from bit 0. The
+      first item is the domain, which is what both kernels and
+      `suite_c::parse_pass` read as the domain tag. Everything after it is the
+      domain tail, opaque here. The name commits to all of `dat`.
+    - `xtr` is any minimal atom. A format whose last field can end in a zero
+      byte ends `xtr` with a fixed nonzero byte, because `build_ring` and
+      `identityFromRing` refuse evidence with a trailing zero byte.
+    - `ring = 'C' | seed | public(seed) | mat(dat) | xtr`, as in item 4.
+
+    `identityFromRing` keeps the ring's own tail and evidence, derives the
+    pass from them, and returns the name. The name does not depend on `xtr`,
+    so **the same seed and `dat` wrapped around new evidence is the same
+    identity**: the same `@p`, the same world keys, and checkpoints written
+    under the old ring restore under the new one. A ring with another `dat`
+    is another name, and a checkpoint does not restore under it. The stored
+    envelope is add-only (§5.4.8), so a page that re-wraps keeps its current
+    `xtr` in its own storage and builds the ring each time it starts a
+    `MesaHost`.
+
+    Three facts for a minter:
+
+    - **A pass must fit a one-fragment proof.** The first-contact proof is
+      `jam([%open-packet pass sender 1 receiver life])`. The kernel takes one
+      fragment only (`+al-take-proof`:
+      `?> =(1 (div (add tob.data 1.023) 1.024))`), and `admission::encode`
+      builds none over `MAX_PROOF` = 1,024 bytes: `new MesaPeer` throws
+      `internal: proof: Limit`. The proof costs the pass's bits plus 437 bits
+      when both names are 128 bits wide, and up to ten bits fewer for narrower
+      names. So whatever the names, every pass of 969 bytes fits, and a
+      970-byte pass fits when its last byte is at most `0x07`. A pass that
+      ends in a `0x01` byte can therefore always be 970 bytes. Gate D (`tail`)
+      measured that against a live ship: 970 bytes with a 128-bit guest name,
+      and 971 with two 125-bit names. The proof page at the ceiling is a
+      1,208-byte datagram.
+    - **Names whose default sponsor is a galaxy are not filtered.** Ames
+      drops a comet whose default sponsor, the low 16 bits of its name, is
+      below 256, before it asks any provider (`+al-take-proof` wants a star
+      or a comet). Such a name ends in a word whose first syllable is `doz`.
+      It is one seed in 256. `generateIdentity` and `identityFromRing` return
+      it like any other, so a minter must draw another seed. The demo page
+      does not, and neither does `openIdentity`.
+    - **A host learns new evidence only when it asks.** A ship that already
+      holds the comet at this life keeps its flows when the guest comes back
+      with a re-wrapped ring, and keeps the pass it admitted. It reads the
+      proof page again only when it needs an attestation, for example after
+      its provider withdraws its vouch (`%snob-notice`). It then gets the new
+      pass, and its provider must accept that one (Gate D, `rewrap`).
+
+    Native tests: `crates/mesa-wasm/tests/tail.rs`.
 
 Builder functions in `mesa_wasm::identity` (pure Rust, natively testable):
 
@@ -460,6 +515,11 @@ the `.d.ts`):
 ```ts
 export function generateIdentity(seed: Uint8Array /*32*/, domain: string): Identity;
 export function identityFromRing(ring: Uint8Array, domain: string): Identity;
+// The bytes inside a public page an Urbit agent published as
+// noun+[%octs width dat]: a read of such a %grow returns
+// jam([%noun %octs width dat]). Throws on any other page (another mark, not
+// %octs, dat wider than width, not one jam, over 1 MiB).
+export function decodePublicBytes(page: Uint8Array): Uint8Array;
 
 export class Identity {
   readonly ship: string;        // @p, e.g. "~sampel-...--...", from path::ship
@@ -761,7 +821,8 @@ inputs.
 
 ```text
 mesa-ws-relay --listen 127.0.0.1:39300
-              --allow 127.0.0.1:39320 [--allow 127.0.0.1:39320-39329 ...]   # at least one; refuses to start without
+              --allow 127.0.0.1:39320 [--allow 127.0.0.1:39320-39329 ...]   # at least one of --allow and
+              [--allow-file /etc/mesa-relay/allow]                          # --allow-file; refuses to start without
               [--udp-bind 0.0.0.0] [--udp-ports 39310-39319] [--port-quarantine-secs 120]
               [--max-sessions 64] [--max-per-ip 8]
               [--handshake-secs 5] [--max-pending 128] [--max-pending-per-ip 16]
@@ -777,14 +838,36 @@ mesa-ws-relay --listen 127.0.0.1:39300
 
 Start-up refusals:
 
-- no `--allow`
-- an `--allow` entry that is unspecified, broadcast or multicast, or that
-  overlaps `--listen` or `--udp-ports`
+- neither `--allow` nor `--allow-file`
+- an `--allow-file` that cannot be read, is not a regular file, is over
+  1 MiB or 4,096 entries, or has a line that is not an entry
+- an entry, from either source, that is unspecified, broadcast or multicast,
+  or that overlaps `--listen` or `--udp-ports`
 - neither `--allow-origin` nor `--any-origin`, when `--listen` is not loopback
   or `--trusted-proxy` is set. WebSockets are not bound by CORS, so without
   an Origin check any website could make its visitors' browsers open sessions
   and turn them into a distributed flooder of the allowlisted ships.
 - `--max-pending` below `--max-sessions`
+
+**`--allow-file` and SIGHUP.** The file holds one `A.B.C.D:PORT[-PORT]` per
+line. Blank lines are skipped and `#` starts a comment. Its entries are added
+to the `--allow` entries, which never change. A file with no entries is
+accepted, so a relay can start before any host is listed; it then forwards
+only to the `--allow` entries, or to nothing.
+
+When `--allow-file` is given, `SIGHUP` reads the file again (without it,
+SIGHUP keeps its default action). The handler is installed before the
+`listen` line is printed.
+
+- The new list is in force for new sessions at once.
+- A session whose target is still listed is not touched: same session, same
+  lane, same counters. Listing one more host disconnects nobody.
+- A session whose target is no longer listed is closed with code 1008 and
+  reason `allow`. The allowlist is the security boundary, so taking a host
+  off it stops forwarding to that host.
+- If the file cannot be read, parsed or accepted, the list in force stays as
+  it was and one failed `allow` event is logged. Replace the file with a
+  rename, not by writing it in place, so the relay never reads half of it.
 
 The relay writes JSON lines to stdout, which tests assert on:
 
@@ -793,7 +876,9 @@ The relay writes JSON lines to stdout, which tests assert on:
 {"event":"open","session":1,"client":"127.0.0.1:52344","lane":"127.0.0.1:39310","to":"127.0.0.1:39320"}
 {"event":"refuse","client":"127.0.0.1:52345","status":503,"reason":"per-ip|sessions|pending|ports|origin|allow|path|subprotocol|handshake-timeout"}
 {"event":"dgram","session":1,"dir":"ws>udp|udp>ws","len":115,"head":"0011223344556677"}   # --trace only
-{"event":"close","session":1,"reason":"client|idle|pong|text|oversize|error|shutdown",
+{"event":"allow","source":"start|reload","ok":true,"entries":2}                             # --allow-file only
+{"event":"allow","source":"reload","ok":false,"reason":"--allow-file /etc/mesa-relay/allow: allow file line 2: ..."}
+{"event":"close","session":1,"reason":"client|idle|pong|text|oversize|error|shutdown|allow",
  "ws_in":12,"udp_out":11,"udp_in":9,"ws_out":9,
  "drops":{"shape":0,"size":1,"rate":0,"global_rate":0,"queue":0,"udp_send":0,"udp_refused":0,"test":0}}
 ```
@@ -878,14 +963,18 @@ The relay writes JSON lines to stdout, which tests assert on:
 `lib.rs` exposes the pure pieces so they can be unit tested:
 
 - `Config::parse(args)`, including every start-up refusal
-- `Allow` (single addresses and port ranges)
+- `Allow` (single addresses and port ranges), `parse_allow_file(text)`,
+  `Config::load_allow()` (the `--allow` entries plus the file as it reads now)
 - `shape_ok(&[u8]) -> Result<(), Drop>`
 - `TokenBucket::take(now_ms, bytes)`
 - `PortPool` (least-recently-freed, quarantine)
 - `client_addr(peer, headers, trusted) -> IpAddr`
 - `async fn run(config, shutdown)`
+- `Relay::bind(config, log)`, `Relay::reload_handle() -> Reload`,
+  `Reload::reload()` (re-read `--allow-file`), `Relay::serve(shutdown)`
 
-`main.rs` only parses arguments and calls `run`.
+`main.rs` parses arguments, binds, calls `Reload::reload` on SIGHUP when
+`--allow-file` is given, and serves.
 
 ## 7. Demo page (`web/`)
 
@@ -986,6 +1075,10 @@ Shorthand used below:
   `tools/test-browser.sh` defaults it to `$TMPDIR/libmesa-browser-e2e`).
 - Each builder uses its own `CARGO_TARGET_DIR=$SCRATCH/target-<name>` to
   avoid build-lock contention.
+  `tools/test-browser.sh` builds into `$SCRATCH/target-web` and
+  `$SCRATCH/target-wasm`; `MESA_E2E_TARGET` and `MESA_E2E_WASM_TARGET` point
+  it at other directories, for example one shared target directory on a
+  machine short of disk.
 - `npm install playwright` runs in `$SCRATCH/node` only, and harness scripts
   find it with `MESA_E2E_NODE_MODULES=$SCRATCH/node/node_modules`.
 
@@ -1128,6 +1221,30 @@ cargo build --release --target wasm32-unknown-unknown -p mesa-wasm
     `cargo run -p mesa-wasm --example script` prints the SHA-256 of every sent
     pact in a fixed exchange with a fixed seed and incarnations. `smoke.mjs`
     must print the same digest from the wasm build.
+15. Tails and evidence (`tests/tail.rs`, §4.11). A ring with
+    `dat = mat(%cheap)|mat(1)|mat(provider)|mat(subject)` and 86 bytes of
+    evidence imports with its tail and evidence intact; the name changes with
+    the tail and not with the evidence. A guest with the widest such tail and
+    a 704-byte pass, in domain `cheap`, exchanges pleas both ways with a
+    `mesa-test` peer, serves the whole pass on its proof page and in its
+    `Keys` reply, and that reply screens under `cheap` and not under
+    `mesa-test`.
+16. One-fragment ceiling. Walking the pass size up from 704 bytes, the last
+    size with a peer is the one whose proof is exactly 1,024 bytes (970 for
+    the test's two 128-bit names), the next size has none (`proof: Limit`),
+    and the largest one still exchanges a plea.
+17. Re-wrapped ring. A settles a plea each way with B, crashes, and restarts
+    with the same seed and `dat` around other evidence. The checkpoint
+    restores at the same revision, the next plea each way is number 2 on the
+    same flows, nothing is delivered twice, and the proof page now serves the
+    new pass. Control: the same checkpoint under a ring with another `dat`
+    is refused.
+18. `decode_public_bytes` (`tests/public.rs`). Fixed pages, one of them
+    `(jam [%noun %octs 4 0x201])` as vere prints it, decode to their bytes
+    with high zero bytes kept. Another mark, another tag, a `dat` wider than
+    its width, a bare atom, raw bytes, a truncated page and a page over 1 MiB
+    are refused. Teeth: return the atom without its width, and the
+    zero-byte case fails.
 
 **`mesa-ws-relay` tests:**
 
@@ -1190,6 +1307,21 @@ cargo build --release --target wasm32-unknown-unknown -p mesa-wasm
     the traffic.
   - `--test-drop-every 2` drops exactly half
   - `--trace` prints one `dgram` line per datagram with the right `len`
+  - `--allow-file` and reload: with host A in the file, a session to A
+    round-trips and B gets 403. Rewriting the file changes nothing until
+    `Reload::reload()`; after it B is admitted and the session to A is the
+    same open session. A file that does not parse, and a missing file, leave
+    the list in force. Taking A off the file closes A's session with 1008
+    and reason `allow`, leaves B's alone, and makes B the default target.
+    Teeth: skip the swap in `reload` and B is still refused; skip the
+    re-check in the session and A's session stays open.
+  - the binary and a real `SIGHUP`: the file is read again, the open session
+    survives, the new target is admitted, a broken file logs one failed
+    `allow` event, and `SIGTERM` still exits 0. Teeth: without the handler
+    the process dies on the signal.
+
+  Unit tests cover the file's syntax, the entry cap, and that file entries
+  pass the same refusals as `--allow` entries.
 
   Teeth: removing the shape gate must fail the random-bytes test.
 
@@ -1361,7 +1493,28 @@ node tools/browser-e2e/urbit-live.mjs boot      # fresh pier, about 1.5 minutes;
 node tools/browser-e2e/urbit-live.mjs configure # reinstall the fixtures on an existing pier
 node tools/browser-e2e/urbit-live.mjs node      # web/mesa-host.js scenarios L1–L4
 node tools/browser-e2e/urbit-live.mjs browser   # headless Chromium driving web/test.html
+node tools/browser-e2e/urbit-live.mjs tail      # a guest of a second domain: tail, evidence, 704 B, the ceiling
+node tools/browser-e2e/urbit-live.mjs rewrap    # restart a guest with its ring re-wrapped
+node tools/browser-e2e/urbit-live.mjs config    # print the resolved paths and ports; starts nothing
 ```
+
+The pier is `$MESA_LIVE_PIER` (default `$S/pier`) and evidence goes to
+`$MESA_LIVE_EVIDENCE` (default `$S/urbit-evidence`). Every port has its own
+variable, so a second harness, or another project's rig, can run beside this
+one. The defaults are the ports above:
+
+| variable | default | what |
+|---|---|---|
+| `MESA_LIVE_PORT_AMES` | 39400 | the ship's Ames UDP port |
+| `MESA_LIVE_PORT_HTTP` | 39480 | the ship's HTTP port |
+| `MESA_LIVE_PORT_GATEWAY` | 39429 | the dawn gateway (boot only) |
+| `MESA_LIVE_PORT_RELAY_NODE`, `_LANE_NODE` | 39402, 39410 | relay and its UDP lane for `node`, `tail`, `rewrap` |
+| `MESA_LIVE_PORT_RELAY_BROWSER`, `_LANE_BROWSER` | 39403, 39411 | the same for `browser` |
+| `MESA_LIVE_PORT_WEB` | 39430 | the page server |
+
+The ship's ports are passed to vere on every start, so an existing pier moves
+with them. A value that is not a port, or two that collide, is refused before
+anything starts.
 
 What the run does:
 
@@ -1397,9 +1550,63 @@ Two facts from the live run:
 - A public read of an Urbit `%grow` of `noun+[%octs w d]` returns the jammed
   page, `jam([%noun %octs w d])`, not the raw `d`. For example, `/large` is
   4,134 B for 4,115 B of data. mesa-peer publications return raw bytes. The
-  harness cues the value and checks the bytes inside it.
+  harness cues the value with its own decoder and with the wasm export
+  `decodePublicBytes`, and checks that both give the bytes.
 - The guest logs `session receive: Profile(Coordinate)` (rejected) once or
   twice per run. The run still passes.
+
+**`tail`: a guest of a second domain.** `configure` installs
+`fixtures/mesa-test-guest.hoon` a second time under the agent name `cheap`
+(`MESA_LIVE_TAIL_DOMAIN`). Jael names a domain after the agent that sent
+`%anex`, so the ship, itself a `%mesa-test` comet, now serves two domains.
+`tail` and `rewrap` install it on a pier that was configured before it
+existed. The guests are assembled by the harness as §4.11 describes, with
+`dat = mat(%cheap)|mat(1)|mat(provider)|mat(subject)`, and never get a name
+whose default sponsor is a galaxy. `tail` runs four guests through
+`web/mesa-host.js` and builds a fifth identity that never reaches the ship
+(sizes vary by a byte with the width of the two names):
+
+| guest | pass | proof | proof page datagram | result |
+|---|---|---|---|---|
+| typical: `google`, a 21-digit subject, 86 B of evidence | 190 B | 243 B or less | 425 B or less | first contact, plea delivered |
+| widest tail (16 B provider, 128 B subject), evidence padded | 704 B | 758 B | 942 B | first contact; 24 B and 16,000 B pleas, a 4,100 B message back, both public reads |
+| ceiling: evidence padded until the proof is one fragment | 970 B (971 B when both names are 125 bits wide) | 1,024 B | 1,208 B | first contact, plea delivered |
+| one byte more | 971 B (972 B) | 1,025 B | none | `new MesaPeer` throws `internal: proof: Limit` |
+| stranger: allowed in `%mesa-test`'s provider only | 190 B | 243 B or less | 425 B or less | asked for its proof again and again; no settlement in 15 s; unknown to jael |
+
+For each admitted guest the run checks an exact-SHA delivery line counted
+once, the Ames channel key, and jael: `%pynt` holds the guest at life 1 with
+exactly the pass it presented, and `%dome` files it under `%cheap`. First
+contact took about 1.6 s in each case, the same as a `%mesa-test` guest. The
+ceiling is found per run, as the largest pass whose proof to this ship is at
+most 1,024 B; it is at least 970 B because the pass ends in a `0x01` byte
+(§4.11). The relay, which closes a session on any message over 1,472 B,
+dropped nothing.
+
+**`rewrap`: the same ring around new evidence.** One seed and one `dat`, two
+rings: 86 B of evidence (a 190 B pass), then 457 B (a 561 B pass). The
+provider is told the first pass only.
+
+1. Under the first ring: first contact, plea `4/f/1`, a 300 B message back.
+   Jael holds the first pass.
+2. The guest stops and starts again on the second ring over the same store
+   (`rewrap` in the guest plan; the stored envelope is untouched). The ship
+   is told nothing. The checkpoint restores at the revision the first ring
+   left. Pleas of 500 B and 16,000 B go out as `4/f/2` and `4/f/3` and are
+   delivered once each; a 4,100 B message arrives on the backward flow; a
+   public read works. The ship asks no provider anything, jael still holds
+   the first pass, and the Ames channel key is unchanged.
+3. The provider is told the second pass and then withdraws its vouch
+   (`[%snob ship]`), while the guest is away. The guest returns on the second
+   ring. The ship peeks for the proof, the provider answers for the second
+   pass, plea `4/f/4` is delivered once, and jael now holds the second pass
+   at the same life.
+
+Teeth, each run once against the ship: a restarted guest that is not given
+the second ring fails step 2's "runs on the second ring"; a provider that is
+not told the second pass before it withdraws fails all of step 3 (the plea
+never settles, so the soft block is real); a guest allowed only in
+`%mesa-test`'s provider fails `tail` at first contact.
 
 ## 10. Ownership and order
 
