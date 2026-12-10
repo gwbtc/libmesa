@@ -1,0 +1,26 @@
+[package]
+name = "mesa-wasm"
+description = "Browser (wasm32) Urbit-Mesa peer: suite-C identity, session, public reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mesa-bytes = { path = "../mesa-bytes" }
+mesa-core = { path = "../mesa-core" }
+mesa-crypto = { path = "../mesa-crypto" }
+mesa-flow = { path = "../mesa-flow" }
+mesa-identity = { path = "../mesa-identity" }
+mesa-noun = { path = "../mesa-noun" }
+mesa-urbit = { path = "../mesa-urbit" }
+mesa-wire = { path = "../mesa-wire" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.130"
+
+[lints]
+workspace = true

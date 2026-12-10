@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>libmesa browser guest</title>
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>libmesa browser guest</h1>
+  <p class="note">A suite-C guest identity that speaks Mesa over WebSocket &rarr; relay &rarr; UDP.
+  The identity lives unencrypted in this origin's IndexedDB. Browser storage has no rollback
+  protection: clearing it, restoring an old copy or using one identity in two browsers can make a
+  later plea report <q>settled ok</q> although the remote never delivered it.</p>
+  <p id="boot" class="status">loading&hellip;</p>
+</header>
+<main>
+<section id="panel-identity">
+  <h2>Identity</h2>
+  <dl>
+    <dt>@p</dt><dd id="ship">none</dd>
+    <dt>live key</dt><dd id="live-key" class="mono">&ndash;</dd>
+    <dt>domain</dt><dd id="domain">&ndash;</dd>
+  </dl>
+  <div class="row">
+    <button id="generate" type="button">Generate guest</button>
+    <button id="export" type="button">Export bundle</button>
+    <label class="file">Import bundle <input id="import-file" type="file" accept="application/json,.json"></label>
+  </div>
+  <div id="export-done" class="row hidden">
+    <a id="export-link" download="libmesa-guest-bundle.json">Download bundle</a>
+    <button id="export-delete" type="button">I saved it: delete from this browser</button>
+  </div>
+  <p id="identity-msg" class="status"></p>
+</section>
+
+<section id="panel-connection">
+  <h2>Connection</h2>
+  <div class="grid">
+    <label>relay URL <input id="f-relay" value="ws://127.0.0.1:39300/mesa"></label>
+    <label>to (A.B.C.D:PORT) <input id="f-to" value="127.0.0.1:39320"></label>
+    <label>remote @p <input id="f-ship"></label>
+    <label>remote life <input id="f-life" value="1"></label>
+    <label>remote key (hex) <input id="f-key" class="mono"></label>
+    <label>remote domain <input id="f-domain" value="mesa-test"></label>
+    <label>agent <input id="f-agent" value="mesa-bytes"></label>
+  </div>
+  <div class="row">
+    <button id="connect" type="button">Connect</button>
+    <button id="disconnect" type="button">Disconnect</button>
+  </div>
+  <dl>
+    <dt>WebSocket</dt><dd id="ws-state">idle</dd>
+    <dt>reconnects</dt><dd id="reconnects">0</dd>
+    <dt>stalls</dt><dd id="stalls">0</dd>
+    <dt>window</dt><dd id="window">&ndash;</dd>
+    <dt>revision</dt><dd id="revision">&ndash;</dd>
+    <dt>stored revision</dt><dd id="stored-revision">&ndash;</dd>
+    <dt>settled ok</dt><dd id="settled-count">0</dd>
+  </dl>
+  <p id="connection-msg" class="status"></p>
+</section>
+
+<section id="panel-read">
+  <h2>Read</h2>
+  <p class="note">Optional publisher connection for public reads (same identity).</p>
+  <div class="grid">
+    <label>relay URL <input id="f-rrelay" value=""></label>
+    <label>to <input id="f-rto" value=""></label>
+    <label>publisher @p <input id="f-rship"></label>
+    <label>publisher life <input id="f-rlife" value="1"></label>
+    <label>publisher key (hex) <input id="f-rkey" class="mono"></label>
+    <label>publisher domain <input id="f-rdomain" value="mesa-test"></label>
+  </div>
+  <div class="row">
+    <input id="read-path" class="wide mono" value="publ/1/g/x/1/mesa-bytes//1/large">
+    <button id="read" type="button">Read</button>
+  </div>
+  <dl>
+    <dt>publisher WebSocket</dt><dd id="read-ws">idle</dd>
+    <dt>result</dt><dd id="read-result">&ndash;</dd>
+    <dt>length</dt><dd id="read-len">&ndash;</dd>
+    <dt>preview</dt><dd id="read-preview" class="mono preview">&ndash;</dd>
+  </dl>
+</section>
+
+<section id="panel-send">
+  <h2>Send</h2>
+  <textarea id="send-text" rows="3">hello from a browser guest</textarea>
+  <div class="row">
+    <select id="send-mode"><option value="text">UTF-8 text</option><option value="hex">hex</option></select>
+    <button id="send" type="button">Send plea</button>
+  </div>
+  <h3>Received</h3>
+  <ul id="received"></ul>
+</section>
+
+<section id="panel-log">
+  <h2>Log</h2>
+  <ol id="log"></ol>
+</section>
+</main>
+</body>
+</html>
