@@ -47,12 +47,27 @@ impl<P: Protection> Engine<P> {
                 )
                 .ok_or(DropReason::Protection)?
         };
+        // The 32 to 64*k bytes an %auth fragment carries. For a ONE-leaf object
+        // under Mesa-v1 that is the ROOT-finalized hash itself, not the left
+        // spine: a one-leaf spine is a bare chaining value, from which no
+        // reader can recover the root the signature or MAC covers. The kernel
+        // reads it the same way: ames.hoon (gw/final 9f437ff) authenticates
+        // `dat` directly when the object has one leaf (10720-10722 for an
+        // over-MTU poke, `?:(=(1 tof) dat.data ...)` for an %auth page) and
+        // its own sender puts `root.lss-proof` there (`?:(=(1 wid) ...)`).
+        let auth_fragment = || {
+            if native && binding.bytes.len() <= mesa_lss::LEAF_BYTES {
+                tree.mesa_root().to_vec()
+            } else {
+                tree.proof()
+            }
+        };
         let proof;
         let mut leaf = [0; mesa_lss::LEAF_BYTES];
         let mut pair_bytes = [0; 64];
         let (fragment, auth) = match fragment {
             Fragment::Auth(0) => {
-                proof = tree.proof();
+                proof = auth_fragment();
                 (proof.as_slice(), signature.wire())
             }
             Fragment::Data(i) => {
@@ -114,8 +129,9 @@ impl<P: Protection> Engine<P> {
             Ok(bytes) => bytes,
             Err(_) if native && ack.is_some() => {
                 // A compact proof announces an object whose inline leaf would
-                // exceed the MTU. Its reader still fetches and verifies the leaf.
-                let proof = tree.proof();
+                // exceed the MTU. Its reader authenticates the announced root
+                // and then fetches and verifies the leaf.
+                let proof = auth_fragment();
                 encode(&proof, signature.wire()).map_err(|_| DropReason::ResourceLimit)?
             }
             Err(_) => return Err(DropReason::ResourceLimit),

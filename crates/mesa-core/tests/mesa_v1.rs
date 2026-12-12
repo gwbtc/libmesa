@@ -1,6 +1,7 @@
 use mesa_core::{protection::SignedPublic, *};
 use mesa_crypto::{KeyPair, PublicKey};
 use mesa_wire::mesa_v1 as wire;
+use mesa_wire::{Auth, Data, Fragment, Name};
 use std::collections::{BTreeMap, VecDeque};
 fn view(id: u128) -> PreconfiguredPeer {
     PreconfiguredPeer::new(PeerId(id), "gw-btc", 1, 0, KeyHandle(id as u64)).unwrap()
@@ -417,5 +418,206 @@ fn private_pokes_and_peek_pages_use_publisher_domains_across_authorities() {
             );
             assert_eq!(b.usage().reads, 0);
         }
+    }
+}
+
+/// Kernel model for ONE-leaf messages that do not fit inline (comet.cheap
+/// transport fault B). ames.hoon at gw/final 9f437ff reads the 32-byte `dat`
+/// of such a poke as the message root and authenticates the sender's
+/// signature or MAC over it (`?> (authenticate [dat aut pok])`, 10720-10722);
+/// its own sender puts `root.lss-proof` there (`?:(=(1 wid) ...)`, 14563), and
+/// an %auth page with one leaf is read the same way (`?:(=(1 tof) dat ...)`).
+/// Before the fix libmesa sent the leaf's non-root chaining value, the MAC
+/// check failed and Ames crashed the event on every retransmit.
+fn kernel_authenticates(
+    receiver: &SignedPublic,
+    receiver_view: &PreconfiguredPeer,
+    sender_view: &PreconfiguredPeer,
+    private: bool,
+    path: &[u8],
+    data: wire::Data<'_>,
+) -> bool {
+    let Ok(root) = <[u8; 32]>::try_from(data.fragment) else {
+        return false;
+    };
+    let auth = match data.auth {
+        wire::Auth::Signature(s) => Auth::Signature(s),
+        wire::Auth::Mac(m) => Auth::Mac(m),
+        _ => return false,
+    };
+    receiver.verify_object(
+        receiver_view,
+        sender_view,
+        private,
+        Name {
+            publisher: sender_view.id,
+            domain: sender_view.domain(),
+            rift: sender_view.rift,
+            bloq: 13,
+            fragment: Fragment::Init,
+            path,
+        },
+        Data {
+            total_bytes: data.total_bytes,
+            auth,
+            fragment: data.fragment,
+        },
+        &root,
+    )
+}
+
+fn pair_views() -> (PreconfiguredPeer, PreconfiguredPeer) {
+    (
+        PreconfiguredPeer::new(PeerId(0), "gw-btc", 1, 0, KeyHandle(0)).unwrap(),
+        PreconfiguredPeer::new(PeerId(1), "gw-btc", 1, 0, KeyHandle(1)).unwrap(),
+    )
+}
+fn protection(i: u8) -> SignedPublic {
+    SignedPublic::new(
+        KeyHandle(i as u64),
+        KeyPair::from_seed(&[i; 32]),
+        BTreeMap::from([(
+            KeyHandle(1 - i as u64),
+            KeyPair::from_seed(&[1 - i; 32]).public_key(),
+        )]),
+    )
+    .mesa_v1(BTreeMap::from([
+        (PeerId(0), b"/~zod//1/".to_vec()),
+        (PeerId(1), b"/~nec//1/".to_vec()),
+    ]))
+}
+fn sender_engine() -> Engine<SignedPublic> {
+    let (a, b) = pair_views();
+    let mut e = Engine::new(Config::mesa_v1(), a, protection(0)).unwrap();
+    e.step(Event::InstallPeer(b)).unwrap();
+    e.step(Event::SetAttachment {
+        peer: PeerId(1),
+        attachment: Some(Attachment(1)),
+    })
+    .unwrap();
+    e
+}
+fn sent(actions: &[Action]) -> Vec<u8> {
+    actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Send { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a packet")
+}
+
+#[test]
+fn over_mtu_one_leaf_poke_carries_the_root_the_kernel_authenticates() {
+    // Long names, like a real gw/final flow path, push the inline limit well
+    // under one leaf, so sizes up to 1024 bytes take the compact form.
+    let path: Vec<u8> = (0..300).map(|i| b'a' + (i % 26) as u8).collect();
+    let ack: Vec<u8> = (0..300).map(|i| b'A' + (i % 26) as u8).collect();
+    let (a_view, b_view) = pair_views();
+    let receiver = protection(1);
+    for private in [false, true] {
+        let mut forms = BTreeMap::<&str, usize>::new();
+        for size in (600..=1100).chain([1, 2048]) {
+            let bytes: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
+            let mut e = sender_engine();
+            e.step(Event::Bind {
+                path: path.clone(),
+                bytes: bytes.clone(),
+                access: if private {
+                    Access::Peer(PeerId(1))
+                } else {
+                    Access::Public
+                },
+            })
+            .unwrap();
+            let packet = sent(
+                &e.step(Event::Poke {
+                    peer: PeerId(1),
+                    path: path.clone(),
+                    ack: ack.clone(),
+                })
+                .unwrap(),
+            );
+            assert!(packet.len() <= 1472, "size {size}: {} bytes", packet.len());
+            let p =
+                wire::decode(&packet, wire::Checksum::VereBytes, wire::Limits::DATAGRAM).unwrap();
+            let wire::Body::Poke { data, .. } = p.body else {
+                panic!("size {size}: not a poke");
+            };
+            assert_eq!(data.total_bytes, size as u64);
+            if data.fragment.len() == size {
+                *forms.entry("inline").or_default() += 1;
+                assert_eq!(data.fragment, &bytes[..]);
+            } else if size <= mesa_lss::LEAF_BYTES {
+                *forms.entry("compact-one-leaf").or_default() += 1;
+                let root = mesa_lss::Tree::build(&bytes).unwrap().mesa_root();
+                assert_eq!(data.fragment, &root[..], "size {size}: dat is not the root");
+                assert!(
+                    kernel_authenticates(&receiver, &b_view, &a_view, private, &path, data),
+                    "size {size} private={private}: the kernel would reject dat"
+                );
+            } else {
+                *forms.entry("compact-multi-leaf").or_default() += 1;
+                let v = mesa_lss::Verifier::new(size, data.fragment).unwrap();
+                assert!(v.mesa_root().is_ok());
+            }
+        }
+        // All three forms were exercised, so the window is really covered.
+        assert_eq!(forms.len(), 3, "private={private}: {forms:?}");
+        assert!(forms["compact-one-leaf"] > 100, "{forms:?}");
+    }
+}
+
+#[test]
+fn explicit_auth_peek_of_a_one_leaf_object_answers_with_the_root() {
+    let (a_view, b_view) = pair_views();
+    let receiver = protection(1);
+    for size in [0usize, 1, 900, 1024] {
+        let bytes = vec![5u8; size];
+        let mut e = sender_engine();
+        e.step(Event::Bind {
+            path: b"one-leaf".to_vec(),
+            bytes: bytes.clone(),
+            access: Access::Public,
+        })
+        .unwrap();
+        let peek = mesa_wire::profile::Profile::MesaV1
+            .encode(
+                &mesa_wire::Packet {
+                    hop: 0,
+                    body: mesa_wire::Body::Peek(Name {
+                        publisher: PeerId(0),
+                        domain: a_view.domain(),
+                        rift: 0,
+                        bloq: 13,
+                        fragment: Fragment::Auth(0),
+                        path: b"one-leaf",
+                    }),
+                },
+                Config::mesa_v1().wire,
+            )
+            .unwrap();
+        let page = sent(
+            &e.step(Event::Receive {
+                claimed_peer: PeerId(1),
+                attachment: Attachment(1),
+                bytes: &peek,
+            })
+            .unwrap(),
+        );
+        let p = wire::decode(&page, wire::Checksum::VereBytes, wire::Limits::DATAGRAM).unwrap();
+        let wire::Body::Page { data, .. } = p.body else {
+            panic!("size {size}: not a page");
+        };
+        let root = mesa_lss::Tree::build(&bytes).unwrap().mesa_root();
+        assert_eq!(data.fragment, &root[..], "size {size}");
+        assert!(kernel_authenticates(
+            &receiver,
+            &b_view,
+            &a_view,
+            false,
+            b"one-leaf",
+            data
+        ));
     }
 }
